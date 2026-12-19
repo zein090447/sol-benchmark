@@ -27,7 +27,7 @@
     const nameEl = document.getElementById('sideKitName');
     if (nameEl) nameEl.textContent = kit.valid ? (kit.activeKitLabel && kit.activeKitLabel !== 'Not set' ? kit.activeKitLabel : t('not_set')) : t('not_set');
     const verEl = document.getElementById('sideVersion');
-    if (verEl) verEl.textContent = 'v' + (state.data.version || '1.5.0');
+    if (verEl) verEl.textContent = 'v' + (state.data.version || '1.5.1');
   }
 
   function renderNotReady() {
@@ -274,6 +274,13 @@
         window.__solInstallTimer = setInterval(pollInstall, 1500);
       });
     });
+    root.querySelectorAll('[data-action="open-zips-folder"]').forEach(function (b) { b.addEventListener('click', openZipsFolder); });
+    root.querySelectorAll('[data-action="show-zip"]').forEach(function (b) {
+      b.addEventListener('click', async function () {
+        const res = await Sol.post('/api/zips/open', { name: b.getAttribute('data-name') || '' });
+        if (!res.ok) Sol.toast(t('toast_zips_open_failed'), { tone: 'bad' });
+      });
+    });
     root.querySelectorAll('tr[data-action="open-report"]').forEach(function (tr) {
       const go = function () {
         const cell = tr.querySelector('.cell-build');
@@ -321,6 +328,7 @@
   function bindKit() {
     const root = view();
     root.querySelectorAll('[data-action="open-setup"]').forEach(function (b) { b.addEventListener('click', openSetup); });
+    root.querySelectorAll('[data-action="open-zips-folder"]').forEach(function (b) { b.addEventListener('click', openZipsFolder); });
     root.querySelectorAll('[data-action="install-build"]').forEach(function (b) {
       b.addEventListener('click', async function () {
         const id = b.getAttribute('data-id');
@@ -1012,6 +1020,11 @@
   }
 
   /* ---------------- shared actions ---------------- */
+
+  async function openZipsFolder() {
+    const res = await Sol.post('/api/zips/open', {});
+    if (!res.ok) Sol.toast(t('toast_zips_open_failed'), { tone: 'bad' });
+  }
 
   async function openSetup() {
     if (setupPending) return;

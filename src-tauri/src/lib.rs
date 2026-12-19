@@ -477,6 +477,42 @@ fn inspect_kit(kit_path: &str) -> Value {
     })
 }
 
+fn list_zips(kit_path: &Path) -> Value {
+    let dir = kit_path.join("zips");
+    let mut items: Vec<Value> = Vec::new();
+    if let Ok(rd) = fs::read_dir(&dir) {
+        for e in rd.flatten() {
+            let p = e.path();
+            if !p.is_file() {
+                continue;
+            }
+            let name = e.file_name().to_string_lossy().to_string();
+            if !name.to_lowercase().ends_with(".zip") {
+                continue;
+            }
+            let meta = e.metadata().ok();
+            let size = meta.as_ref().map(|m| m.len()).unwrap_or(0);
+            let modified = meta
+                .as_ref()
+                .and_then(|m| m.modified().ok())
+                .map(|t| chrono::DateTime::<Utc>::from(t).to_rfc3339())
+                .unwrap_or_default();
+            items.push(json!({ "name": name, "size": size, "modified": modified }));
+        }
+    }
+    items.sort_by(|a, b| {
+        b["modified"]
+            .as_str()
+            .unwrap_or("")
+            .cmp(a["modified"].as_str().unwrap_or(""))
+    });
+    json!({
+        "dir": dir.to_string_lossy().to_string(),
+        "exists": dir.is_dir(),
+        "items": items
+    })
+}
+
 fn state_payload(st: &AppState) -> Value {
     let cfg = st.config.lock().unwrap().clone();
     let mut kit = inspect_kit(&cfg.kit_path);
@@ -495,6 +531,11 @@ fn state_payload(st: &AppState) -> Value {
         obj.insert("activeKitLabel".into(), Value::String(active_kit_label.clone()));
     }
     let job = st.job.lock().unwrap().clone();
+    let zips = if valid {
+        list_zips(Path::new(&cfg.kit_path))
+    } else {
+        json!({ "dir": "", "exists": false, "items": [] })
+    };
     let mut builds: Vec<Value> = Vec::new();
     if let Some(cat) = kit["catalog"].as_array() {
         for c in cat {
@@ -530,6 +571,7 @@ fn state_payload(st: &AppState) -> Value {
             "kitPath": cfg.kit_path,
             "theme": cfg.theme,
             "accent": cfg.accent,
+            "language": cfg.lang,
             "lang": cfg.lang,
             "resultsDir": cfg.results_dir,
             "notify": cfg.notify,
@@ -537,6 +579,7 @@ fn state_payload(st: &AppState) -> Value {
             "localBuilds": cfg.local_builds
         },
         "kit": kit,
+        "zips": zips,
         "activeKitLabel": active_kit_label,
         "results": {
             "source": "kit",
@@ -835,7 +878,11 @@ fn api_call(
         if let Some(v) = b.get("accent").and_then(|x| x.as_str()) {
             cfg.accent = v.to_string();
         }
-        if let Some(v) = b.get("lang").and_then(|x| x.as_str()) {
+        if let Some(v) = b
+            .get("language")
+            .and_then(|x| x.as_str())
+            .or_else(|| b.get("lang").and_then(|x| x.as_str()))
+        {
             cfg.lang = v.to_string();
         }
         if let Some(v) = b.get("resultsDir").and_then(|x| x.as_str()) {
@@ -1222,6 +1269,36 @@ fn api_call(
         save_config(&state.root, &cfg);
         drop(cfg);
         return json!({ "status": 200, "body": { "ok": true, "state": state_payload(&state) } });
+    }
+    if route == "/api/zips/open" && m == "POST" {
+        let cfg = state.config.lock().unwrap().clone();
+        let kit = PathBuf::from(&cfg.kit_path);
+        if !kit.is_dir() {
+            return json!({ "status": 400, "body": { "error": "kit_invalid" } });
+        }
+        let dir = kit.join("zips");
+        let _ = fs::create_dir_all(&dir);
+        let name = b.get("name").and_then(|x| x.as_str()).unwrap_or("").trim().to_string();
+        let res = if name.is_empty() {
+            Command::new("explorer.exe").arg(&dir).spawn()
+        } else {
+            let ok_name = !name.contains('/')
+                && !name.contains('\\')
+                && !name.contains("..")
+                && name.to_lowercase().ends_with(".zip");
+            if !ok_name {
+                return json!({ "status": 400, "body": { "error": "bad_name" } });
+            }
+            let file = dir.join(&name);
+            if !file.is_file() {
+                return json!({ "status": 404, "body": { "error": "not_found" } });
+            }
+            Command::new("explorer.exe").arg("/select,").arg(&file).spawn()
+        };
+        return match res {
+            Ok(_) => json!({ "status": 200, "body": { "ok": true } }),
+            Err(e) => json!({ "status": 500, "body": { "error": "open_failed", "message": e.to_string() } }),
+        };
     }
     if route == "/api/run" && m == "POST" {
         let cfg = state.config.lock().unwrap().clone();

@@ -77,6 +77,13 @@
     return t(builds === 1 ? 'hero_queued_one' : 'hero_queued', { b: builds, r: entries.length * 2 });
   }
 
+  function fmtSize(n) {
+    const v = Number(n) || 0;
+    if (v >= 1024 * 1024) return (v / (1024 * 1024)).toFixed(1) + ' MB';
+    if (v >= 1024) return Math.round(v / 1024) + ' KB';
+    return v + ' B';
+  }
+
   /* ---------------- Home ---------------- */
 
   function hero(d, job) {
@@ -221,6 +228,52 @@
         '</div></div>';
     }
 
+    const zipItems = (d.zips && d.zips.items) || [];
+    const isTauri = !!(window.__TAURI__ || window.__TAURI_INTERNALS__);
+    let zipsHtml = '';
+    if (kit.valid) {
+      const head =
+        '<div class="section-head">' +
+          '<h2 class="section-title">' + esc(t('zips_title')) + '</h2>' +
+          '<div class="section-meta">' +
+            (zipItems.length ? '<button type="button" class="btn btn-outline btn-sm" data-action="open-zips-folder">' + ic('folder') + '<span>' + esc(t('zips_open_folder')) + '</span></button>' : esc(t('zips_desc'))) +
+          '</div>' +
+        '</div>';
+      if (!zipItems.length) {
+        zipsHtml = head +
+          '<div class="card empty-panel" style="padding:18px 8px">' +
+            '<div class="empty-icon">' + ic('file') + '</div>' +
+            '<p class="empty-title">' + esc(t('zips_empty_title')) + '</p>' +
+            '<p class="empty-sub">' + esc(t('zips_empty')) + '</p>' +
+          '</div>';
+      } else {
+        zipsHtml = head +
+          '<div class="card table-card"><div class="table-scroll">' +
+          '<table class="data home-table">' +
+            '<thead><tr>' +
+              '<th>' + esc(t('col_file')) + '</th>' +
+              '<th>' + esc(t('col_size')) + '</th>' +
+              '<th>' + esc(t('col_date')) + '</th>' +
+              '<th class="right">' + esc(t('col_actions')) + '</th>' +
+            '</tr></thead>' +
+            '<tbody>' +
+              zipItems.map(function (z) {
+                return '<tr>' +
+                  '<td class="cell-build">' + esc(z.name) + '</td>' +
+                  '<td>' + esc(fmtSize(z.size)) + '</td>' +
+                  '<td class="cell-date">' + esc(Sol.fmtDateTime(z.modified)) + '</td>' +
+                  '<td class="right"><div class="row-actions">' +
+                    '<button type="button" class="btn btn-outline btn-sm" data-action="show-zip" data-name="' + esc(z.name) + '">' + ic('folder') + '<span>' + esc(t('zips_show')) + '</span></button>' +
+                    (!isTauri ? '<a class="btn btn-outline btn-sm" href="/api/zips/file?name=' + encodeURIComponent(z.name) + '" download>' + ic('download') + '<span>' + esc(t('zips_download')) + '</span></a>' : '') +
+                  '</div></td>' +
+                '</tr>';
+              }).join('') +
+            '</tbody>' +
+          '</table>' +
+          '</div></div>';
+      }
+    }
+
     return pageHead('home') + hero(d, job) +
       '<div class="section-head">' +
         '<h2 class="section-title">' + esc(t('latest_result')) +
@@ -228,7 +281,7 @@
         '</h2>' +
         '<div class="section-meta">' + esc(latest ? Sol.fmtDateTime(latest.timestamp) : '') + '</div>' +
       '</div>' +
-      latestHtml + tableHtml;
+      latestHtml + tableHtml + zipsHtml;
   }
 
   /* ---------------- Kit settings ---------------- */
@@ -262,6 +315,7 @@
       if (kit.hasSetup) {
         parts.push('<button type="button" class="link-btn" data-action="open-setup" title="' + esc(t('kit_setup_help')) + '">' + ic('terminal') + '<span>' + esc(t('open_setup')) + '</span></button>');
       }
+      parts.push('<button type="button" class="link-btn" data-action="open-zips-folder" title="' + esc(t('zips_folder_help')) + '">' + ic('folder') + '<span>' + esc(t('zips_open_folder')) + '</span></button>');
       kitStatus = '<div class="status-line">' + parts.join('') + '</div>';
     } else {
       kitStatus =

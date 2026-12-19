@@ -444,6 +444,23 @@ function demoRuns() {
   ];
 }
 
+function listZips(kit) {
+  const dir = kit && kit.valid ? path.join(kit.path, 'zips') : '';
+  const items = [];
+  if (!dir) return { dir: '', exists: false, items };
+  try {
+    for (const d of fs.readdirSync(dir, { withFileTypes: true })) {
+      if (!d.isFile() || !/\.zip$/i.test(d.name)) continue;
+      try {
+        const st = fs.statSync(path.join(dir, d.name));
+        items.push({ name: d.name, size: st.size, modified: st.mtime.toISOString() });
+      } catch (e) { /* skip */ }
+    }
+  } catch (e) { /* no zips folder yet */ }
+  items.sort((a, b) => new Date(b.modified) - new Date(a.modified));
+  return { dir, exists: fs.existsSync(dir), items };
+}
+
 function loadResults(kit) {
   const runs = [];
   if (!kit || !kit.valid) return runs;
@@ -1679,6 +1696,7 @@ function statePayload() {
       activeKitLabel: kit.gameName || (kit.valid ? 'activity-bench kit' : 'Not set')
     },
     builds,
+    zips: listZips(kit),
     results: {
       source: demo ? 'demo' : 'kit',
       runs: runs.map((r) => ({
@@ -1807,6 +1825,30 @@ function handleApi(req, res, url) {
     return true;
   }
 
+  if (method === 'GET' && p === '/api/zips/file') {
+    const name = url.searchParams.get('name') || '';
+    if (!/^[A-Za-z0-9._ -]+\.zip$/i.test(name) || name.includes('..') || path.basename(name) !== name) {
+      sendText(res, 400, 'Bad request'); return true;
+    }
+    const kit = inspectKit(config.kitPath);
+    if (!kit.valid) { sendText(res, 404, 'Not found'); return true; }
+    const file = path.join(kit.path, 'zips', name);
+    try {
+      const st = fs.statSync(file);
+      if (!st.isFile()) throw new Error('not_file');
+      res.writeHead(200, {
+        'Content-Type': 'application/zip',
+        'Content-Disposition': 'attachment; filename="' + name.replace(/"/g, '') + '"',
+        'Content-Length': st.size,
+        'Cache-Control': 'no-store'
+      });
+      fs.createReadStream(file).pipe(res);
+    } catch (e) {
+      sendText(res, 404, 'Not found');
+    }
+    return true;
+  }
+
   if (method === 'POST') {
     readBody(req).then((body) => {
       try {
@@ -1927,6 +1969,29 @@ function handlePost(p, body, res) {
     const r = action === 'remove' ? removeFromQueue(kit, id) : addToQueue(kit, id);
     if (r.error) return sendJson(res, 400, r);
     return sendJson(res, 200, { ok: true, result: r, state: statePayload() });
+  }
+
+  if (p === '/api/zips/open') {
+    const kit = inspectKit(config.kitPath);
+    if (!kit.valid) return sendJson(res, 400, { error: 'kit_invalid' });
+    const dir = path.join(kit.path, 'zips');
+    try { fs.mkdirSync(dir, { recursive: true }); } catch (e) { /* ignore */ }
+    const name = String(body.name || '').trim();
+    let args = [dir];
+    if (name) {
+      if (!/^[A-Za-z0-9._ -]+\.zip$/i.test(name) || name.includes('..') || path.basename(name) !== name) {
+        return sendJson(res, 400, { error: 'bad_name' });
+      }
+      const file = path.join(dir, name);
+      if (!fs.existsSync(file)) return sendJson(res, 404, { error: 'not_found' });
+      args = ['/select,', file];
+    }
+    try {
+      spawn('explorer.exe', args, { detached: true, stdio: 'ignore' }).unref();
+      return sendJson(res, 200, { ok: true });
+    } catch (e) {
+      return sendJson(res, 500, { error: 'open_failed', message: e.message });
+    }
   }
 
   if (p === '/api/report/export') {

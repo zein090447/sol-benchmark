@@ -101,5 +101,9 @@
   update_failed: "Couldn't check for updates. Check your internet connection and try again.",
   update_busy: 'An update is already installing.',
   update_uptodate_toast: 'sol is up to date ({version}).',
-  update_available_toast: 'sol {version} is available. Open Settings to install it.'
+  update_available_toast: 'sol {version} is available. Open Settings to install it.',
+  zips_title: 'Result zips', zips_desc: 'Send these zip files to the actiVIty team.', zips_open_folder: 'Open zips folder', zips_folder_help: 'Opens the kit\'s zips folder in Explorer.',
+  zips_show: 'Show in folder', zips_download: 'Download', col_file: 'File', col_size: 'Size',
+  zips_empty_title: 'No result zips yet', zips_empty: 'Zips appear here when the kit packs a finished run.',
+  toast_zips_open_failed: 'Could not open the zips folder.'
 };

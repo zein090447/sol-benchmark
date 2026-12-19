@@ -116,6 +116,23 @@ function prettyExeName(exePath) {
   return prettify(cleaned);
 }
 
+function kitNumber(s) {
+  const m = /kit[-_\s]*(\d+)/i.exec(String(s || ''));
+  return m ? 'Kit ' + m[1] : '';
+}
+
+function kitDisplayName(kitPath) {
+  const base = path.basename(kitPath || '');
+  if (base && base.toLowerCase() !== 'kit') {
+    return kitNumber(base) || prettify(base) || 'Kit';
+  }
+  for (const f of ['CHANGELOG-FIXES.md', 'README.md']) {
+    const n = kitNumber(readText(path.join(kitPath, f)));
+    if (n) return n;
+  }
+  return 'Kit';
+}
+
 function parseLocalDate(str) {
   if (!str) return null;
   const d = new Date(str);
@@ -1657,9 +1674,8 @@ function statePayload() {
   const demo = false;
   const runs = realRuns;
   const builds = buildLibrary(kit);
-  const activeKitLabel = kit.valid
-    ? (kit.gameName || (kit.installed && Object.values(kit.installed)[0] && Object.values(kit.installed)[0].display) || 'activity-bench kit')
-    : 'Not set';
+  const kitLabel = kit.valid ? kitDisplayName(kit.path) : 'Not set';
+  const activeKitLabel = kitLabel;
   const doneSet = new Set(listLines(readText(path.join(kit.path, 'results', 'done.txt'))));
   const allQueuedDone = kit.valid && kit.queueEntries.length > 0 &&
     kit.queueEntries.every((e) => doneSet.has(e.id + '-ss') && doneSet.has(e.id + '-sx'));
@@ -1693,7 +1709,7 @@ function statePayload() {
       allQueuedDone,
       catalogCount: kit.catalog.length,
       installedCount: Object.keys(kit.installed || {}).length,
-      activeKitLabel: kit.gameName || (kit.valid ? 'activity-bench kit' : 'Not set')
+      activeKitLabel: kitLabel
     },
     builds,
     zips: listZips(kit),

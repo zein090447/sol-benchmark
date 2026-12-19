@@ -27,7 +27,7 @@
     const nameEl = document.getElementById('sideKitName');
     if (nameEl) nameEl.textContent = kit.valid ? (kit.activeKitLabel && kit.activeKitLabel !== 'Not set' ? kit.activeKitLabel : t('not_set')) : t('not_set');
     const verEl = document.getElementById('sideVersion');
-    if (verEl) verEl.textContent = 'v' + (state.data.version || '1.5.1');
+    if (verEl) verEl.textContent = 'v' + (state.data.version || '1.5.2');
   }
 
   function renderNotReady() {

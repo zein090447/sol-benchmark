@@ -513,17 +513,58 @@ fn list_zips(kit_path: &Path) -> Value {
     })
 }
 
+fn kit_number(s: &str) -> Option<String> {
+    let lower = s.to_lowercase();
+    let idx = lower.find("kit")?;
+    let rest = lower[idx + 3..].trim_start_matches(|c: char| c == '-' || c == '_' || c == ' ');
+    let digits: String = rest.chars().take_while(|c| c.is_ascii_digit()).collect();
+    if digits.is_empty() {
+        None
+    } else {
+        Some(format!("Kit {}", digits))
+    }
+}
+
+fn kit_display_name(kit_path: &Path) -> String {
+    let base = kit_path
+        .file_name()
+        .map(|s| s.to_string_lossy().to_string())
+        .unwrap_or_default();
+    if !base.is_empty() && !base.eq_ignore_ascii_case("kit") {
+        if let Some(n) = kit_number(&base) {
+            return n;
+        }
+        let pretty = base
+            .replace(['-', '_'], " ")
+            .split_whitespace()
+            .map(|w| {
+                let mut c = w.chars();
+                match c.next() {
+                    Some(f) => f.to_uppercase().collect::<String>() + c.as_str(),
+                    None => String::new(),
+                }
+            })
+            .collect::<Vec<_>>()
+            .join(" ");
+        if !pretty.is_empty() {
+            return pretty;
+        }
+    }
+    for f in ["CHANGELOG-FIXES.md", "README.md"] {
+        let t = read_text(&kit_path.join(f));
+        if let Some(n) = kit_number(&t) {
+            return n;
+        }
+    }
+    "Kit".to_string()
+}
+
 fn state_payload(st: &AppState) -> Value {
     let cfg = st.config.lock().unwrap().clone();
     let mut kit = inspect_kit(&cfg.kit_path);
     let valid = kit["valid"].as_bool().unwrap_or(false);
-    let game_name = kit["gameName"].as_str().unwrap_or("").to_string();
     let active_kit_label = if valid {
-        if !game_name.is_empty() {
-            game_name
-        } else {
-            "activity-bench kit".to_string()
-        }
+        kit_display_name(Path::new(&cfg.kit_path))
     } else {
         "Not set".to_string()
     };

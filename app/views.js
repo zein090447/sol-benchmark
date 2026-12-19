@@ -92,7 +92,7 @@
     const qErrors = kit.queueErrors || [];
     const running = !!(job && job.active);
     const stopping = running && (job.stopRequested || job.status === 'stopping');
-    const label = kit.gameName || kit.activeKitLabel || t('the_kit');
+    const label = kit.activeKitLabel || kit.gameName || t('the_kit');
     let eyebrow = '';
     let title = t('hero_run_title');
     let desc = '';

@@ -12,6 +12,7 @@
     kitDraft: null,
     kitError: '',
     localDraft: '',
+    importDraft: '',
     ready: false,
     loadError: false,
     loading: true,
@@ -140,10 +141,38 @@
     root.setAttribute('data-theme-pref', theme);
     const accent = /^#[0-9a-fA-F]{6}$/.test(cfg.accent || '') ? cfg.accent : '#C6F47C';
     const c = hexToRgb(accent);
+    const onDark = luminance(accent) < 0.3 ? mix(accent, '#FFFFFF', 0.55) : accent;
     root.style.setProperty('--accent', accent);
     root.style.setProperty('--accent-ink', Sol.accentInk(accent));
     root.style.setProperty('--accent-soft', 'rgba(' + c.r + ', ' + c.g + ', ' + c.b + ', 0.24)');
-    root.style.setProperty('--accent-on-dark', luminance(accent) < 0.3 ? mix(accent, '#FFFFFF', 0.55) : accent);
+    root.style.setProperty('--accent-on-dark', onDark);
+    root.style.setProperty('--side-bg', mix('#121518', accent, 0.14));
+    root.style.setProperty('--side-card', mix('#1A1F24', accent, 0.18));
+    root.style.setProperty('--side-card-line', mix('#262D34', accent, 0.26));
+    root.style.setProperty('--side-divider', mix('#22282E', accent, 0.22));
+    root.style.setProperty('--side-active', 'rgba(' + c.r + ', ' + c.g + ', ' + c.b + ', 0.20)');
+    root.style.setProperty('--side-text-active', onDark);
+    if (resolved === 'dark') {
+      root.style.setProperty('--bg', mix('#0F1114', accent, 0.08));
+      root.style.setProperty('--panel', mix('#16191E', accent, 0.10));
+      root.style.setProperty('--panel-soft', mix('#1B1F25', accent, 0.11));
+      root.style.setProperty('--panel-head', mix('#1E2229', accent, 0.12));
+      root.style.setProperty('--line', mix('#2A2F38', accent, 0.16));
+      root.style.setProperty('--line-soft', mix('#22262E', accent, 0.13));
+      root.style.setProperty('--input', mix('#121519', accent, 0.08));
+      root.style.setProperty('--input-line', mix('#2F353F', accent, 0.18));
+      root.style.setProperty('--hover', mix('#1D2128', accent, 0.12));
+      root.style.setProperty('--btn-bg', mix('#191D23', accent, 0.12));
+      root.style.setProperty('--btn-line', mix('#2F353F', accent, 0.22));
+      root.style.setProperty('--btn-hover', mix('#232830', accent, 0.18));
+      root.style.setProperty('--editor', mix('#0D1014', accent, 0.08));
+      root.style.setProperty('--editor-bar', mix('#1A1E24', accent, 0.15));
+      root.style.setProperty('--hero', mix('#181B21', accent, 0.18));
+      root.style.setProperty('--toast-bg', mix('#181B21', accent, 0.18));
+    } else {
+      ['--bg','--panel','--panel-soft','--panel-head','--line','--line-soft','--input','--input-line','--hover','--btn-bg','--btn-line','--btn-hover','--editor','--editor-bar','--hero','--toast-bg']
+        .forEach(function (v) { root.style.removeProperty(v); });
+    }
   };
 
   /* ---------------- API ---------------- */
@@ -153,6 +182,22 @@
     if (body !== undefined) {
       init.headers['Content-Type'] = 'application/json';
       init.body = JSON.stringify(body);
+    }
+    const invoke = (window.__TAURI__ && window.__TAURI__.core && window.__TAURI__.core.invoke) ||
+                   (window.__TAURI_INTERNALS__ && window.__TAURI_INTERNALS__.invoke);
+    if (typeof invoke === 'function') {
+      try {
+        const res = await invoke('api_call', {
+          method: method || 'GET',
+          path: url,
+          body: body !== undefined ? body : null
+        });
+        const status = (res && res.status) || 200;
+        const data = (res && res.body) || {};
+        return { ok: status >= 200 && status < 300, status: status, data: data };
+      } catch (e) {
+        return { ok: false, status: 500, data: { error: 'ipc_error', message: String(e) } };
+      }
     }
     try {
       const res = await fetch(url, init);

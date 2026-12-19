@@ -1,0 +1,2 @@
+cargo:rustc-link-search=native=D:\benching kit 3\sol-benchmark\src-tauri\target\debug\build\webview2-com-sys-40aabd8b3e7f438d\out\x64
+cargo:rustc-link-lib=advapi32

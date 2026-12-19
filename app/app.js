@@ -246,6 +246,34 @@
     root.querySelectorAll('[data-action="open-log"]').forEach(function (b) { b.addEventListener('click', openLogModal); });
     root.querySelectorAll('[data-action="stop-run"]').forEach(function (b) { b.addEventListener('click', stopRun); });
     root.querySelectorAll('[data-action="open-setup"]').forEach(function (b) { b.addEventListener('click', openSetup); });
+    root.querySelectorAll('[data-action="install-build"]').forEach(function (b) {
+      b.addEventListener('click', async function () {
+        const id = b.getAttribute('data-id');
+        const url = b.getAttribute('data-url');
+        const name = b.getAttribute('data-name') || id;
+        const res = await Sol.post('/api/builds/install', { id: id, url: url, name: name });
+        if (!res.ok) {
+          Sol.toast((res.data && res.data.error) || 'Could not start install', true);
+          return;
+        }
+        Sol.toast('Downloading and compiling ' + name + '...');
+        if (window.scrollTo) window.scrollTo(0, 0);
+        if (window.__solInstallTimer) clearInterval(window.__solInstallTimer);
+        const pollInstall = async function () {
+          const st = await Sol.api('GET', '/api/state');
+          if (st && st.ok && st.data) {
+            state.data = st.data;
+            render();
+            if (!(st.data.job && st.data.job.running)) {
+              clearInterval(window.__solInstallTimer);
+              window.__solInstallTimer = null;
+            }
+          }
+        };
+        pollInstall();
+        window.__solInstallTimer = setInterval(pollInstall, 1500);
+      });
+    });
     root.querySelectorAll('tr[data-action="open-report"]').forEach(function (tr) {
       const go = function () {
         const cell = tr.querySelector('.cell-build');
@@ -293,6 +321,34 @@
   function bindKit() {
     const root = view();
     root.querySelectorAll('[data-action="open-setup"]').forEach(function (b) { b.addEventListener('click', openSetup); });
+    root.querySelectorAll('[data-action="install-build"]').forEach(function (b) {
+      b.addEventListener('click', async function () {
+        const id = b.getAttribute('data-id');
+        const url = b.getAttribute('data-url');
+        const name = b.getAttribute('data-name') || id;
+        const res = await Sol.post('/api/builds/install', { id: id, url: url, name: name });
+        if (!res.ok) {
+          Sol.toast((res.data && res.data.error) || 'Could not start install', true);
+          return;
+        }
+        Sol.toast('Downloading and compiling ' + name + '...');
+        if (window.scrollTo) window.scrollTo(0, 0);
+        if (window.__solInstallTimer) clearInterval(window.__solInstallTimer);
+        const pollInstall = async function () {
+          const st = await Sol.api('GET', '/api/state');
+          if (st && st.ok && st.data) {
+            state.data = st.data;
+            render();
+            if (!(st.data.job && st.data.job.running)) {
+              clearInterval(window.__solInstallTimer);
+              window.__solInstallTimer = null;
+            }
+          }
+        };
+        pollInstall();
+        window.__solInstallTimer = setInterval(pollInstall, 1500);
+      });
+    });
     const input = document.getElementById('kitPathInput');
     const browseBtn = root.querySelector('[data-action="browse-kit"]');
     let skipBlur = false;
@@ -319,6 +375,92 @@
     if (browseBtn) {
       browseBtn.addEventListener('mousedown', function () { skipBlur = true; });
       browseBtn.addEventListener('click', function () { skipBlur = false; openKitPicker(); });
+    }
+    const gameInput = document.getElementById('gamePathInput');
+    const browseGameBtn = root.querySelector('[data-action="browse-game"]');
+    let skipGameBlur = false;
+    function applyGamePath(val) {
+      api('POST', '/api/kit/game', { path: val }).then(function (r) {
+        if (r.error) {
+          Sol.toast(r.message || ('Could not set game path: ' + r.error), true);
+          return;
+        }
+        state.gameDraft = null;
+        if (r.state) state.data = r.state;
+        Sol.toast('Game set to ' + (r.gameExe || val));
+        render();
+      }).catch(function () {
+        Sol.toast('Could not set game path', true);
+      });
+    }
+    if (gameInput) {
+      gameInput.addEventListener('input', function () { state.gameDraft = gameInput.value; });
+      gameInput.addEventListener('keydown', function (ev) {
+        if (ev.key === 'Enter') {
+          ev.preventDefault();
+          const v = gameInput.value.trim();
+          if (v) applyGamePath(v);
+        }
+      });
+      gameInput.addEventListener('blur', function () {
+        if (skipGameBlur) { skipGameBlur = false; return; }
+        const v = gameInput.value.trim();
+        if (v && v !== (state.data.kit.gameExe || '')) applyGamePath(v);
+      });
+    }
+    if (browseGameBtn) {
+      browseGameBtn.addEventListener('mousedown', function () { skipGameBlur = true; });
+      browseGameBtn.addEventListener('click', function () {
+        skipGameBlur = false;
+        Sol.pickFolder({
+          title: 'Select game folder',
+          initial: state.data.kit.gameExe ? state.data.kit.gameExe.replace(/[\\/][^\\/]+$/, '') : '',
+          onSelect: function (p) { applyGamePath(p); }
+        });
+      });
+    }
+    const buildsDirInput = document.getElementById('buildsDirInput');
+    const browseBuildsDirBtn = root.querySelector('[data-action="browse-builds-dir"]');
+    let skipBuildsDirBlur = false;
+    function applyBuildsDir(val) {
+      api('POST', '/api/kit/builds-dir', { path: val }).then(function (r) {
+        if (r.error) {
+          Sol.toast(r.message || ('Could not set builds folder: ' + r.error), true);
+          return;
+        }
+        state.buildsDirDraft = null;
+        if (r.state) state.data = r.state;
+        Sol.toast('Builds folder set to ' + (r.buildsDir || val));
+        render();
+      }).catch(function () {
+        Sol.toast('Could not set builds folder', true);
+      });
+    }
+    if (buildsDirInput) {
+      buildsDirInput.addEventListener('input', function () { state.buildsDirDraft = buildsDirInput.value; });
+      buildsDirInput.addEventListener('keydown', function (ev) {
+        if (ev.key === 'Enter') {
+          ev.preventDefault();
+          const v = buildsDirInput.value.trim();
+          if (v) applyBuildsDir(v);
+        }
+      });
+      buildsDirInput.addEventListener('blur', function () {
+        if (skipBuildsDirBlur) { skipBuildsDirBlur = false; return; }
+        const v = buildsDirInput.value.trim();
+        if (v && v !== (state.data.kit.buildsDir || '')) applyBuildsDir(v);
+      });
+    }
+    if (browseBuildsDirBtn) {
+      browseBuildsDirBtn.addEventListener('mousedown', function () { skipBuildsDirBlur = true; });
+      browseBuildsDirBtn.addEventListener('click', function () {
+        skipBuildsDirBlur = false;
+        Sol.pickFolder({
+          title: 'Select builds / work folder',
+          initial: state.data.kit.buildsDir || '',
+          onSelect: function (p) { applyBuildsDir(p); }
+        });
+      });
     }
     const resetBtn = root.querySelector('[data-action="reset-kit-path"]');
     if (resetBtn) {
@@ -448,11 +590,39 @@
   function bindBuilds() {
     const root = view();
     root.querySelectorAll('[data-action="open-setup"]').forEach(function (b) { b.addEventListener('click', openSetup); });
+    root.querySelectorAll('[data-action="install-build"]').forEach(function (b) {
+      b.addEventListener('click', async function () {
+        const id = b.getAttribute('data-id');
+        const url = b.getAttribute('data-url');
+        const name = b.getAttribute('data-name') || id;
+        const res = await Sol.post('/api/builds/install', { id: id, url: url, name: name });
+        if (!res.ok) {
+          Sol.toast((res.data && res.data.error) || 'Could not start install', true);
+          return;
+        }
+        Sol.toast('Downloading and compiling ' + name + '...');
+        if (window.scrollTo) window.scrollTo(0, 0);
+        if (window.__solInstallTimer) clearInterval(window.__solInstallTimer);
+        const pollInstall = async function () {
+          const st = await Sol.api('GET', '/api/state');
+          if (st && st.ok && st.data) {
+            state.data = st.data;
+            render();
+            if (!(st.data.job && st.data.job.running)) {
+              clearInterval(window.__solInstallTimer);
+              window.__solInstallTimer = null;
+            }
+          }
+        };
+        pollInstall();
+        window.__solInstallTimer = setInterval(pollInstall, 1500);
+      });
+    });
 
     const importForm = document.getElementById('importForm');
     if (importForm) importForm.addEventListener('submit', submitImport);
     const importInput = document.getElementById('importUrl');
-    if (importInput) importInput.addEventListener('input', function () { showFormError('importError', ''); });
+    if (importInput) importInput.addEventListener('input', function () { state.importDraft = importInput.value; showFormError('importError', ''); });
 
     const localForm = document.getElementById('localForm');
     if (localForm) localForm.addEventListener('submit', submitLocal);
@@ -492,6 +662,7 @@
     const input = document.getElementById('importUrl');
     const btn = document.getElementById('importBtn');
     const url = (input ? input.value : '').trim();
+    state.importDraft = url;
     if (!url) { showFormError('importError', t('import_empty')); return; }
     if (btn) btn.disabled = true;
     showFormError('importError', '');
@@ -507,6 +678,7 @@
       showFormError('importError', msg);
       return;
     }
+    state.importDraft = '';
     acceptState(res.data.state);
     Sol.toast(t('import_done', { name: res.data.build.name }));
     render();
@@ -621,6 +793,13 @@
     });
     root.querySelectorAll('[data-action="browse-results"]').forEach(function (b) {
       b.addEventListener('click', browseResults);
+    });
+    root.querySelectorAll('[data-action="open-logs"]').forEach(function (b) {
+      b.addEventListener('click', function () {
+        Sol.post('/api/open-logs').then(function (r) {
+          if (!r.ok) Sol.toast('Could not open logs folder', true);
+        });
+      });
     });
     const notifBtn = document.getElementById('notifSwitch');
     if (notifBtn) notifBtn.addEventListener('click', toggleNotifications);

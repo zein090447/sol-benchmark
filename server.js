@@ -840,6 +840,7 @@ function exportReport(kit, runId) {
 /* ------------------------------------------------------------------ */
 
 let job = null;
+let installJob = null;
 let monitorTimer = null;
 let processCheckBusy = false;
 let lastLogFile = '';
@@ -873,6 +874,7 @@ function idleJob() {
 }
 
 function publicJob() {
+  if ((!job || !job.active) && installJob) return installJob;
   if (!job) return idleJob();
   return Object.assign({}, job, { logTail: job.logTail.slice(-40), output: job.output.slice(-40) });
 }
@@ -1221,6 +1223,96 @@ function removeFromQueue(kit, id) {
   return { ok: true };
 }
 
+// Downloads and compiles one build with the kit's own Setup (scripts\setup.ps1 -Builds <id>), then adds it
+// to the kit's queue.txt. Setup runs non-interactively: it uses the game and work folder saved in config.ps1,
+// downloads the source, compiles it, writes builds\<name>\play.ps1 and build-info\<name>.json, and keeps the
+// builds that are already in queue.txt.
+function ensureKitBuildsDir(kitRoot, buildsDir) {
+  if (!buildsDir) return;
+  const cfgPath = path.join(kitRoot, 'config.ps1');
+  let text = readText(cfgPath);
+  if (!text) return;
+  const cur = text.match(/^\$BuildsDir\s*=\s*'((?:[^']|'')*)'/m);
+  if (cur && cur[1]) return;
+  const line = "$BuildsDir = '" + String(buildsDir).replace(/'/g, "''") + "'";
+  const re = /^\$BuildsDir\s*=\s*'(?:[^']|'')*'/m;
+  if (re.test(text)) text = text.replace(re, line);
+  else text = text.replace(/\s*$/, '\n') + line + '\n';
+  fs.writeFileSync(cfgPath, text, 'utf8');
+}
+
+function startInstall(id, url, name) {
+  const kit = inspectKit(config.kitPath);
+  if (!kit.valid) return { error: 'kit_invalid' };
+  if ((job && job.active) || (installJob && installJob.running)) return { error: 'already_running' };
+  if (!id) return { error: 'missing_build_info' };
+  if (!kit.catalog.some((c) => c.id === id)) return { error: 'not_in_catalog' };
+  const setupScript = path.join(kit.path, 'scripts', 'setup.ps1');
+  if (!fs.existsSync(setupScript)) return { error: 'setup_missing' };
+  const j = {
+    active: false,
+    kind: 'install',
+    running: true,
+    status: 'running',
+    startedAt: new Date().toISOString(),
+    endedAt: null,
+    exitCode: null,
+    log: ['Setting up ' + (name || id) + ' with the kit Setup (download and compile)...'],
+    expected: [],
+    done: [],
+    progress: 0
+  };
+  installJob = j;
+  ensureKitBuildsDir(kit.path, kit.buildsDir);
+  const push = (line) => {
+    const clean = String(line).replace(/\s+$/, '');
+    if (!clean) return;
+    j.log.push(clean);
+    if (j.log.length > 300) j.log.shift();
+  };
+  let child;
+  try {
+    child = spawn('powershell.exe', ['-NoProfile', '-ExecutionPolicy', 'Bypass', '-File', setupScript, '-Builds', id], { cwd: kit.path, windowsHide: true });
+  } catch (e) {
+    j.running = false; j.status = 'failed'; push('Failed to start Setup: ' + e.message);
+    return { error: 'spawn_failed', message: e.message };
+  }
+  let buf = '';
+  const onData = (d) => {
+    buf += d.toString('utf8');
+    const parts = buf.split(/\r?\n/);
+    buf = parts.pop();
+    parts.forEach(push);
+  };
+  child.stdout.on('data', onData);
+  child.stderr.on('data', onData);
+  child.on('error', (err) => {
+    j.running = false; j.status = 'failed'; j.exitCode = -1; j.endedAt = new Date().toISOString();
+    push('Failed to start Setup: ' + err.message);
+  });
+  child.on('close', (code) => {
+    if (buf.trim()) { push(buf); buf = ''; }
+    j.exitCode = code;
+    j.endedAt = new Date().toISOString();
+    const freshKit = inspectKit(config.kitPath);
+    const info = freshKit.installed && freshKit.installed[id];
+    if (code === 0 && info) {
+      const q = addToQueue(freshKit, id);
+      if (q.error) push('Compiled, but could not add ' + id + ' to queue.txt: ' + q.error);
+      else push('Added ' + id + ' to queue.txt.');
+      j.running = false;
+      j.status = 'completed';
+      push('Done: ' + (name || id) + ' is compiled.');
+    } else {
+      j.running = false;
+      j.status = 'failed';
+      const last = j.log.length ? j.log[j.log.length - 1] : '';
+      push('Failed (exit ' + code + '). ' + last);
+    }
+  });
+  return { ok: true };
+}
+
 function importFromGithub(urlStr) {
   const kit = inspectKit(config.kitPath);
   if (!kit.valid) return { error: 'kit_invalid' };
@@ -1272,14 +1364,49 @@ function addLocalBuild(folder) {
   return { ok: true, build: entry };
 }
 
+function setKitGamePath(inputPath) {
+  const kit = inspectKit(config.kitPath);
+  if (!kit.valid) return { error: 'kit_invalid' };
+  const raw = String(inputPath || '').trim().replace(/^"(.*)"$/, '$1');
+  if (!raw) return { error: 'empty_path' };
+  const resolved = path.resolve(raw);
+  let st;
+  try { st = fs.statSync(resolved); } catch (e) { return { error: 'not_found' }; }
+  let exePath = '';
+  if (st.isFile() && resolved.toLowerCase().endsWith('.exe')) {
+    exePath = resolved;
+  } else if (st.isDirectory()) {
+    let entries = [];
+    try { entries = fs.readdirSync(resolved); } catch (e) { return { error: 'unreadable' }; }
+    const exes = entries.filter((f) => f.toLowerCase().endsWith('.exe'));
+    const skip = /^(unins|crash|vc_redist|dxsetup|setup|helper|updater|redist)/i;
+    const picked = exes.find((f) => /gta/i.test(f)) || exes.find((f) => !skip.test(f)) || exes[0];
+    if (!picked) return { error: 'no_exe_in_folder' };
+    exePath = path.join(resolved, picked);
+  } else {
+    return { error: 'not_game_path' };
+  }
+  const cfgPath = path.join(kit.path, 'config.ps1');
+  const escaped = exePath.replace(/'/g, "''");
+  let text = readText(cfgPath);
+  const re = /^\$GameExe\s*=\s*'(?:[^']|'')*'/m;
+  if (re.test(text)) {
+    text = text.replace(re, "$GameExe = '" + escaped + "'");
+  } else {
+    text = (text ? text.replace(/\s*$/, '\n') : '') + "$GameExe = '" + escaped + "'\n";
+  }
+  writeText(cfgPath, text);
+  return { ok: true, gameExe: exePath };
+}
+
 function openKitSetup() {
   const kit = inspectKit(config.kitPath);
   if (!kit.valid) return { error: 'kit_invalid' };
   const cmdFile = path.join(kit.path, '1 - Setup.cmd');
   if (!fs.existsSync(cmdFile)) return { error: 'setup_missing' };
   try {
-    spawn('cmd.exe', ['/c', 'start', '"sol - kit setup"', 'cmd.exe', '/c', '"' + cmdFile + '"'], {
-      cwd: kit.path, detached: true, stdio: 'ignore', windowsHide: false
+    spawn('cmd.exe', ['/c', 'start', '""', 'cmd.exe', '/c', '"' + cmdFile + '"'], {
+      cwd: kit.path, detached: true, stdio: 'ignore', windowsHide: false, windowsVerbatimArguments: true
     }).unref();
     return { ok: true };
   } catch (e) {
@@ -1328,8 +1455,8 @@ function browseFs(target) {
 function statePayload() {
   const kit = inspectKit(config.kitPath);
   const realRuns = loadResults(kit);
-  const demo = realRuns.length === 0;
-  const runs = demo ? demoRuns() : realRuns;
+  const demo = false;
+  const runs = realRuns;
   const builds = buildLibrary(kit);
   const activeKitLabel = kit.valid
     ? (kit.gameName || (kit.installed && Object.values(kit.installed)[0] && Object.values(kit.installed)[0].display) || 'activity-bench kit')
@@ -1561,6 +1688,16 @@ function handlePost(p, body, res) {
     return sendJson(res, 200, { ok: true, job: publicJob() });
   }
 
+  if (p === '/api/kit/game') {
+    const r = setKitGamePath(body.path);
+    if (r.error) return sendJson(res, 400, r);
+    return sendJson(res, 200, { ok: true, gameExe: r.gameExe, state: statePayload() });
+  }
+  if (p === '/api/builds/install') {
+    const r = startInstall(String(body.id || '').trim(), String(body.url || '').trim(), String(body.name || body.id || '').trim());
+    if (r.error) return sendJson(res, 400, r);
+    return sendJson(res, 200, { ok: true, job: publicJob() });
+  }
   if (p === '/api/kit/setup') {
     const r = openKitSetup();
     if (r.error) return sendJson(res, 400, r);

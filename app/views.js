@@ -282,6 +282,18 @@
           '<div class="input-wrap">' + ic('folder') + '<input id="kitPathInput" type="text" value="' + esc(draft) + '" spellcheck="false" autocomplete="off" placeholder="' + esc(t('folder_path')) + '"></div>' +
           '<button type="button" class="btn btn-outline" data-action="browse-kit">' + ic('folder') + '<span>' + esc(t('browse')) + '</span></button>' +
         '</div>' +
+        (kit.valid
+          ? '<label class="field-label" for="gamePathInput" style="margin-top:14px">Game folder (or .exe)</label>' +
+            '<div class="input-row">' +
+              '<div class="input-wrap">' + ic('folder') + '<input id="gamePathInput" type="text" value="' + esc(s.gameDraft != null ? s.gameDraft : (kit.gameExe || '')) + '" spellcheck="false" autocomplete="off" placeholder="D:\\GTA6\\game_scarlett_master.exe"></div>' +
+              '<button type="button" class="btn btn-outline" data-action="browse-game">' + ic('folder') + '<span>' + esc(t('browse')) + '</span></button>' +
+            '</div>' +
+            '<label class="field-label" for="buildsDirInput" style="margin-top:14px">Builds / work folder</label>' +
+            '<div class="input-row">' +
+              '<div class="input-wrap">' + ic('folder') + '<input id="buildsDirInput" type="text" value="' + esc(s.buildsDirDraft != null ? s.buildsDirDraft : (kit.buildsDir || '')) + '" spellcheck="false" autocomplete="off" placeholder="C:\\activity-bench-work"></div>' +
+              '<button type="button" class="btn btn-outline" data-action="browse-builds-dir">' + ic('folder') + '<span>' + esc(t('browse')) + '</span></button>' +
+            '</div>'
+          : '') +
         kitStatus +
       '</div>';
 
@@ -384,10 +396,10 @@
       return '<button type="button" class="btn btn-danger btn-sm" data-action="delete-local" data-id="' + id + '">' + ic('trash') + '<span>' + esc(t('act_delete')) + '</span></button>';
     }
     if (!b.installed) {
-      return '<button type="button" class="btn btn-outline btn-sm" data-action="open-setup">' + ic('download') + '<span>' + esc(t('act_install')) + '</span></button>';
+      return '<button type="button" class="btn btn-outline btn-sm" data-action="install-build" data-id="' + esc(b.id) + '" data-url="' + esc(b.url || '') + '" data-name="' + esc(b.name || b.id) + '">' + ic('download') + '<span>' + esc(t('act_install')) + '</span></button>';
     }
     if (b.updateAvailable) {
-      return '<button type="button" class="btn btn-outline btn-sm" data-action="open-setup">' + ic('download') + '<span>' + esc(t('act_update')) + '</span></button>' + queueActionBtn(b);
+      return '<button type="button" class="btn btn-outline btn-sm" data-action="install-build" data-id="' + esc(b.id) + '" data-url="' + esc(b.url || '') + '" data-name="' + esc(b.name || b.id) + '">' + ic('download') + '<span>' + esc(t('act_update')) + '</span></button>' + queueActionBtn(b);
     }
     return queueActionBtn(b);
   }
@@ -397,14 +409,30 @@
     const list = d.builds || [];
     const installed = list.filter(function (b) { return b.installed; }).length;
     const localDraft = Sol.state.localDraft || '';
+    const job = d.job || {};
+    const jobLog = Array.isArray(job.log) ? job.log : [];
+    const lastLine = jobLog.length ? jobLog[jobLog.length - 1] : '';
+    const elapsedSec = job.startedAt ? Math.max(0, Math.round((Date.now() - new Date(job.startedAt).getTime()) / 1000)) : 0;
+    const installBanner = (job.kind === 'install' && (job.running || lastLine))
+      ? '<div class="card pad" style="margin-bottom:16px">' +
+          '<div class="card-head-row">' +
+            '<div>' +
+              '<h2 class="card-title">' + (job.running ? 'Downloading and compiling build…' : (job.exitCode === 0 ? 'Build compiled' : 'Build status')) + '</h2>' +
+              '<p class="card-desc" style="font-family:var(--mono);font-size:12px;margin-top:4px">' + esc(lastLine || 'Starting…') + (job.running ? ' (' + elapsedSec + 's elapsed)' : '') + '</p>' +
+            '</div>' +
+            (job.running ? '<button type="button" class="btn btn-outline btn-sm" data-action="stop-run">Stop</button>' : '') +
+          '</div>' +
+        '</div>'
+      : '';
 
     const importCard =
+      installBanner +
       '<div class="card pad">' +
         '<div class="card-head-row">' +
           '<div><h2 class="card-title">' + esc(t('import_title')) + '</h2><p class="card-desc">' + esc(t('import_desc')) + '</p></div>' +
         '</div>' +
         '<form id="importForm" class="input-row" style="margin-top:16px" novalidate>' +
-          '<div class="input-wrap">' + ic('link') + '<input id="importUrl" type="text" placeholder="' + esc(t('import_placeholder')) + '" spellcheck="false" autocomplete="off" autocapitalize="off" aria-label="' + esc(t('github_url')) + '"></div>' +
+          '<div class="input-wrap">' + ic('link') + '<input id="importUrl" type="text" value="' + esc(Sol.state.importDraft || '') + '" placeholder="' + esc(t('import_placeholder')) + '" spellcheck="false" autocomplete="off" autocapitalize="off" aria-label="' + esc(t('github_url')) + '"></div>' +
           '<button type="submit" class="btn btn-accent" id="importBtn">' + ic('plus') + '<span>' + esc(t('import_url')) + '</span></button>' +
         '</form>' +
         '<div class="form-error" id="importError" hidden></div>' +
@@ -530,6 +558,7 @@
           '<div class="setting-control">' +
             '<button type="button" class="folder-btn" data-action="browse-results" title="' + esc(cfg.resultsFolder) + '">' + ic('folder') + '<span>' + esc(cfg.resultsFolder) + '</span></button>' +
             '<button type="button" class="btn btn-outline btn-sm" data-action="browse-results">' + esc(t('browse')) + '</button>' +
+            '<button type="button" class="btn btn-outline btn-sm" data-action="open-logs">Open logs</button>' +
           '</div>' +
         '</div>' +
         '<div class="setting-row">' +

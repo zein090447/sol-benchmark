@@ -3,6 +3,10 @@
 # they need from official sources only, checks every downloaded file's SHA-256, compiles the builds and makes
 # their launchers. Safe to run again at any time: every step checks what is already done and skips it, so after
 # a problem you just run it again and it continues where it stopped.
+# -Builds <name>[,<name>]: non-interactive (used by sol to download and compile chosen builds). It skips the
+# prompts, compiles those builds and adds them to queue.txt without removing the builds already in the queue.
+param([string[]]$Builds = @())
+$Auto = $Builds.Count -gt 0
 $ErrorActionPreference = 'Stop'
 $ProgressPreference = 'SilentlyContinue'
 [Net.ServicePointManager]::SecurityProtocol = [Net.ServicePointManager]::SecurityProtocol -bor [Net.SecurityProtocolType]::Tls12
@@ -65,6 +69,7 @@ function Fail([string]$t) {
 }
 function Read-Line([string]$p) { $r = Read-Host $p; if ($null -eq $r) { '' } else { "$r" } }
 function Ask-YesNo([string]$q) {
+    if ($Auto) { return $false }
     while ($true) {
         $a = Read-Line "       $q [Y/n]"
         if ($a -match '^\s*(y|yes)?\s*$') { return $true }
@@ -315,6 +320,7 @@ else { Ok "$ramGb GB of RAM" }
 Step 2 'Finding your game copy'
 $game = $GameExe
 if (-not ($game -and (Test-Path -LiteralPath $game))) {
+    if ($Auto) { Fail 'GameExe is not set. Set the game folder in sol or run "1 - Setup.cmd" first.' }
     Info 'A window opens now: find your game folder and pick game_scarlett_master.exe in it.'
     Info '(If no window appears, look behind this one.)'
     Add-Type -AssemblyName System.Windows.Forms
@@ -340,6 +346,10 @@ Info 'The game folder is only read. Nothing in it is ever changed.'
 Step 3 'Choosing the work folder'
 $cfgText = [IO.File]::ReadAllText((Join-Path $Kit 'config.ps1'))
 if ($cfgText -match "(?m)^\`$BuildsDir = ''") {
+    if ($Auto) {
+        Set-ConfigValue 'BuildsDir' $BuildsDir
+        $cfgText = [IO.File]::ReadAllText((Join-Path $Kit 'config.ps1'))
+    } else {
     Info 'Setup puts the builds, their runtime files and their caches in one folder (about 5 GB per build).'
     $a = (Read-Line "       Press Enter to use $BuildsDir, or type another folder").Trim().Trim('"')
     if ($a) { $BuildsDir = $a }
@@ -348,6 +358,7 @@ if ($cfgText -match "(?m)^\`$BuildsDir = ''") {
         if (-not (Ask-YesNo 'Use it anyway?')) { Fail 'Stopped: run Setup again and type a folder without spaces, for example C:\activity-bench-work.' }
     }
     Set-ConfigValue 'BuildsDir' $BuildsDir
+    }
 }
 New-Item -ItemType Directory -Force $BuildsDir, (Join-Path $BuildsDir 'downloads'), (Join-Path $BuildsDir 'logs'), (Join-Path $BuildsDir 'build-info') | Out-Null
 $Runtimes = Join-Path $BuildsDir 'runtimes'
@@ -403,7 +414,13 @@ else {
 Step 5 'Picking the builds to bench'
 $selFile = Join-Path $BuildsDir 'selected.txt'
 $sel = @(if (Test-Path $selFile) { Get-Content $selFile | Where-Object { $_ } } else { 'vicious', 'minixs', 'shadder' })
-while ($true) {
+if ($Auto) {
+    $cat = Read-Catalog
+    $unknown = @($Builds | Where-Object { $n = $_; -not @($cat | Where-Object { $_.Name -eq $n }).Count })
+    if ($unknown.Count) { Fail "These builds are not in builds\\catalog.txt: $($unknown -join ', ')." }
+    $sel = @($Builds | Select-Object -Unique)
+}
+while (-not $Auto) {
     $cat = Read-Catalog
     Write-Host ''
     Write-Host ('       {0,3}  {1,-22} {2,-14} {3,-12} {4}' -f '#', 'Build', 'Version', 'Cards', 'Status') -ForegroundColor White
@@ -590,7 +607,7 @@ foreach ($b in $chosen) {
             name = $b.Name; display = $b.Display; source = $b.Url; version = $s.Ref; commit = $s.Commit
             family = $pk.Family; envPrefix = $pk.Prefix; package = $pk.Package; exe = "target\release\$($pk.Bin).exe"; runExe = $runExe
             launcher = $b.Launcher; prep = (@($prep) -join ' '); rayTracing = $rt; noDriverProfilePatch = $patched
-            prefixes = $prefixes; fairReadback = $readback
+            prefixes = $prefixes; fairReadback = $readback; dataEnv = $dataEnv
             setUp = (Get-Date).ToString('s'); ready = $true
         } | ConvertTo-Json | Set-Content $infoFile -Encoding ascii
         $queue += "$($b.Name)|$launcherDir\play.ps1|$proc|$prepScript|1|2400|$dataEnv|$rt"
@@ -610,7 +627,15 @@ $head = @(
     '# Each line runs on Series S and on Series X.'
     '# name|play script|process|preparation script or empty|mandatory (1/0)|world timeout s|data env|ray tracing kind'
 )
-Set-Content (Join-Path $Kit 'queue.txt') ($head + $queue) -Encoding ascii
+if ($Auto) {
+    # Keep the builds that are already queued; only replace or add the builds set up now.
+    $queueFile = Join-Path $Kit 'queue.txt'
+    $newNames = @($queue | ForEach-Object { ($_ -split '\|')[0] })
+    $kept = @(Get-Content $queueFile -ErrorAction SilentlyContinue | Where-Object { $_ -and -not $_.TrimStart().StartsWith('#') -and (($_ -split '\|')[0].Trim() -notin $newNames) })
+    Set-Content $queueFile ($head + $kept + $queue) -Encoding ascii
+} else {
+    Set-Content (Join-Path $Kit 'queue.txt') ($head + $queue) -Encoding ascii
+}
 Ok "queue.txt: $(@($queue | ForEach-Object { ($_ -split '\|')[0] }) -join ', ')"
 $pm = Join-Path $Kit 'tools\PresentMon.exe'
 New-Item -ItemType Directory -Force (Split-Path -Parent $pm) | Out-Null

@@ -1,0 +1,14 @@
+{
+  "name": "sol-benchmark",
+  "version": "1.4.0",
+  "private": true,
+  "description": "sol - a benchmark utility for the actiVIty bench kit",
+  "main": "server.js",
+  "scripts": {
+    "start": "node server.js",
+    "start:no-open": "node server.js --no-open"
+  },
+  "engines": {
+    "node": ">=18"
+  }
+}

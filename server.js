@@ -7,6 +7,7 @@
  */
 
 const http = require('http');
+const https = require('https');
 const fs = require('fs');
 const fsp = fs.promises;
 const path = require('path');
@@ -1449,6 +1450,187 @@ function browseFs(target) {
 }
 
 /* ------------------------------------------------------------------ */
+/* App updates (GitHub)                                                */
+/* ------------------------------------------------------------------ */
+
+const APP_REPO = 'zein090447/sol-benchmark';
+const APP_PAGE = 'https://github.com/' + APP_REPO;
+let updateState = { installing: false, error: '', version: '' };
+
+function cmpVersion(a, b) {
+  const parts = (v) => String(v || '').replace(/^v/i, '').split(/[^0-9]+/).filter(Boolean).slice(0, 3).map((n) => parseInt(n, 10) || 0);
+  const pa = parts(a), pb = parts(b);
+  for (let i = 0; i < 3; i++) {
+    const x = pa[i] || 0, y = pb[i] || 0;
+    if (x !== y) return x > y ? 1 : -1;
+  }
+  return 0;
+}
+
+function httpsGetBuffer(url, redirects) {
+  const left = redirects == null ? 5 : redirects;
+  return new Promise((resolve, reject) => {
+    let req;
+    try {
+      req = https.get(url, { headers: { 'User-Agent': 'sol-benchmark', 'Accept': 'application/vnd.github+json' }, timeout: 30000 }, (res) => {
+        if (res.statusCode >= 300 && res.statusCode < 400 && res.headers.location && left > 0) {
+          res.resume();
+          resolve(httpsGetBuffer(new URL(res.headers.location, url).toString(), left - 1));
+          return;
+        }
+        if (res.statusCode !== 200) { res.resume(); reject(new Error('HTTP ' + res.statusCode)); return; }
+        const chunks = [];
+        res.on('data', (d) => chunks.push(d));
+        res.on('end', () => resolve(Buffer.concat(chunks)));
+        res.on('error', reject);
+      });
+      req.on('timeout', () => { req.destroy(new Error('Request timed out')); });
+      req.on('error', reject);
+    } catch (e) { reject(e); }
+  });
+}
+
+async function fetchJson(url) {
+  const buf = await httpsGetBuffer(url);
+  return JSON.parse(buf.toString('utf8').replace(/^\uFEFF/, ''));
+}
+
+function isSeaExe() {
+  try { return require('node:sea').isSea(); } catch (e) { return false; }
+}
+
+async function checkUpdate() {
+  const cur = VERSION;
+  const out = { current: cur, latest: '', available: false, url: '', name: '', size: 0, notes: '', error: '' };
+  try {
+    let rel = null;
+    try { rel = await fetchJson('https://api.github.com/repos/' + APP_REPO + '/releases/latest'); } catch (e) { rel = null; }
+    if (rel && rel.tag_name) {
+      out.latest = String(rel.tag_name).replace(/^v/i, '');
+      out.notes = String(rel.name || '');
+      const assets = Array.isArray(rel.assets) ? rel.assets : [];
+      const names = isSeaExe() ? ['sol.exe', 'sol-tauri.exe'] : ['sol.exe', 'sol-tauri.exe'];
+      let asset = null;
+      for (const n of names) { asset = assets.find((a) => a.name === n); if (asset) break; }
+      if (asset) { out.url = asset.browser_download_url; out.name = asset.name; out.size = asset.size || 0; }
+    } else {
+      const pkg = await fetchJson('https://raw.githubusercontent.com/' + APP_REPO + '/main/package.json');
+      if (pkg && pkg.version) out.latest = String(pkg.version);
+    }
+  } catch (e) {
+    out.error = e.message || 'check_failed';
+  }
+  out.available = !!out.latest && cmpVersion(out.latest, cur) > 0;
+  return out;
+}
+
+async function installUpdate() {
+  if (job && job.active) return { error: 'job_running' };
+  if (updateState.installing) return { error: 'update_busy' };
+  const chk = await checkUpdate();
+  if (!chk.available) return { error: 'no_update', latest: chk.latest };
+  updateState.installing = true;
+  updateState.error = '';
+  updateState.version = chk.latest;
+  try {
+    if (isSeaExe()) {
+      if (!chk.url) throw new Error('No update file is published for this version yet.');
+      const buf = await httpsGetBuffer(chk.url);
+      if (buf.length < 200000) throw new Error('The update file is too small.');
+      const tmp = path.join(os.tmpdir(), 'sol-update-' + Date.now() + '.exe');
+      fs.writeFileSync(tmp, buf);
+      const oldExe = process.execPath;
+      const bat = path.join(os.tmpdir(), 'sol-apply-update-' + process.pid + '.cmd');
+      const script = [
+        '@echo off',
+        'setlocal',
+        'set "NEW=' + tmp + '"',
+        'set "OLD=' + oldExe + '"',
+        'set /a n=0',
+        ':wait',
+        'tasklist /FI "PID eq ' + process.pid + '" 2>nul | find "' + process.pid + '" >nul',
+        'if errorlevel 1 goto gone',
+        'set /a n+=1',
+        'if %n% GEQ 120 goto gone',
+        'timeout /t 1 /nobreak >nul',
+        'goto wait',
+        ':gone',
+        'copy /Y "%NEW%" "%OLD%" >nul 2>&1',
+        'if not errorlevel 1 goto copied',
+        'timeout /t 2 /nobreak >nul',
+        'copy /Y "%NEW%" "%OLD%" >nul 2>&1',
+        ':copied',
+        'start "" "%OLD%"',
+        'del /Q "%NEW%" >nul 2>&1',
+        'del /Q "%~f0" >nul 2>&1',
+        ''
+      ].join('\r\n');
+      fs.writeFileSync(bat, script);
+      const ch = spawn('cmd.exe', ['/C', 'start', '', '/min', 'cmd.exe', '/C', bat], { windowsHide: true, detached: true, stdio: 'ignore' });
+      ch.unref();
+      setTimeout(() => process.exit(0), 600);
+      return { ok: true, latest: chk.latest };
+    }
+
+    // Running from source (node server.js): update the source files from main.
+    const stamp = Date.now();
+    const zip = path.join(os.tmpdir(), 'sol-src-' + stamp + '.zip');
+    const buf = await httpsGetBuffer('https://github.com/' + APP_REPO + '/archive/refs/heads/main.zip');
+    fs.writeFileSync(zip, buf);
+    const work = path.join(os.tmpdir(), 'sol-src-' + stamp);
+    const psq = (s) => "'" + String(s).replace(/'/g, "''") + "'";
+    await new Promise((resolve, reject) => {
+      execFile('powershell.exe', ['-NoProfile', '-ExecutionPolicy', 'Bypass', '-Command', 'Expand-Archive -LiteralPath ' + psq(zip) + ' -DestinationPath ' + psq(work) + ' -Force'], { windowsHide: true }, (err) => err ? reject(err) : resolve());
+    });
+    const sub = fs.readdirSync(work).map((n) => path.join(work, n)).find((p) => { try { return fs.statSync(p).isDirectory(); } catch (e) { return false; } });
+    if (!sub) throw new Error('Could not open the update archive.');
+    const copyTree = (src, dst) => {
+      if (!fs.existsSync(src)) return;
+      if (fs.statSync(src).isDirectory()) {
+        fs.mkdirSync(dst, { recursive: true });
+        for (const n of fs.readdirSync(src)) copyTree(path.join(src, n), path.join(dst, n));
+      } else {
+        fs.mkdirSync(path.dirname(dst), { recursive: true });
+        fs.copyFileSync(src, dst);
+      }
+    };
+    for (const n of ['app', 'server.js', 'package.json', 'build-exe.mjs']) copyTree(path.join(sub, n), path.join(ROOT, n));
+    const skip = new Set(['config.ps1', 'queue.txt', 'results', 'old-results', 'zips', 'downloads', 'logs', 'builds', 'updates']);
+    const copyKit = (rel) => {
+      const src = path.join(sub, 'kit', rel);
+      const dst = path.join(ROOT, 'kit', rel);
+      if (!fs.existsSync(src)) return;
+      if (fs.statSync(src).isDirectory()) {
+        fs.mkdirSync(dst, { recursive: true });
+        for (const n of fs.readdirSync(src)) {
+          const r2 = rel ? path.join(rel, n) : n;
+          if (!rel && skip.has(n)) continue;
+          copyKit(r2);
+        }
+      } else {
+        fs.mkdirSync(path.dirname(dst), { recursive: true });
+        fs.copyFileSync(src, dst);
+      }
+    };
+    copyKit('');
+    updateState.installing = false;
+    setTimeout(() => {
+      try { server.close(); } catch (e) { /* ignore */ }
+      try {
+        const ch = spawn(process.execPath, [path.join(ROOT, 'server.js')], { detached: true, stdio: 'ignore' });
+        ch.unref();
+      } catch (e) { /* ignore */ }
+      setTimeout(() => process.exit(0), 500);
+    }, 400);
+    return { ok: true, latest: chk.latest, reloading: true };
+  } catch (e) {
+    updateState.installing = false;
+    updateState.error = e.message || String(e);
+    return { error: 'update_failed', message: updateState.error };
+  }
+}
+
+/* ------------------------------------------------------------------ */
 /* State                                                               */
 /* ------------------------------------------------------------------ */
 
@@ -1505,7 +1687,8 @@ function statePayload() {
         freezes: r.freezes, status: r.status, runCode: r.runCode, series: r.series
       }))
     },
-    job: publicJob()
+    job: publicJob(),
+    update: { installing: updateState.installing, error: updateState.error, version: updateState.version }
   };
 }
 
@@ -1581,6 +1764,11 @@ function handleApi(req, res, url) {
 
   if (method === 'GET' && p === '/api/state') {
     sendJson(res, 200, statePayload());
+    return true;
+  }
+
+  if (method === 'GET' && p === '/api/update/check') {
+    checkUpdate().then((r) => sendJson(res, 200, r)).catch((e) => sendJson(res, 200, { current: VERSION, latest: '', available: false, error: e.message || 'check_failed' }));
     return true;
   }
 
@@ -1697,6 +1885,12 @@ function handlePost(p, body, res) {
     const r = startInstall(String(body.id || '').trim(), String(body.url || '').trim(), String(body.name || body.id || '').trim());
     if (r.error) return sendJson(res, 400, r);
     return sendJson(res, 200, { ok: true, job: publicJob() });
+  }
+  if (p === '/api/update/install') {
+    installUpdate().then((r) => {
+      if (r.error) sendJson(res, 400, r); else sendJson(res, 200, r);
+    }).catch((e) => sendJson(res, 500, { error: 'update_failed', message: e.message }));
+    return;
   }
   if (p === '/api/kit/setup') {
     const r = openKitSetup();

@@ -10,7 +10,16 @@ use std::sync::{Arc, Mutex};
 use std::thread;
 use tauri::State;
 
-const VERSION: &str = "1.0";
+const VERSION: &str = env!("CARGO_PKG_VERSION");
+const APP_REPO: &str = "zein090447/sol-benchmark";
+
+#[derive(Debug, Clone, Default, Serialize)]
+#[serde(rename_all = "camelCase")]
+struct UpdateState {
+    installing: bool,
+    error: String,
+    version: String,
+}
 
 include!(concat!(env!("OUT_DIR"), "/embedded_kit.rs"));
 
@@ -80,7 +89,189 @@ struct AppState {
     config: Mutex<Config>,
     job: Arc<Mutex<JobState>>,
     child: Arc<Mutex<Option<Child>>>,
+    update: Arc<Mutex<UpdateState>>,
 }
+
+const UPDATE_CHECK_PS1: &str = r#"$ErrorActionPreference = 'Stop'
+$ProgressPreference = 'SilentlyContinue'
+try { [Net.ServicePointManager]::SecurityProtocol = [Net.SecurityProtocolType]::Tls12 } catch { }
+$h = @{ 'User-Agent' = 'sol-benchmark'; 'Accept' = 'application/vnd.github+json' }
+$repo = '__REPO__'
+$out = [ordered]@{ latest = ''; url = ''; name = ''; size = 0; notes = ''; error = '' }
+try {
+  $rel = $null
+  try { $rel = Invoke-RestMethod -Headers $h -Uri "https://api.github.com/repos/$repo/releases/latest" -TimeoutSec 15 } catch { $rel = $null }
+  if ($rel -and $rel.tag_name) {
+    $out.latest = ("$($rel.tag_name)" -replace '^v', '')
+    $out.notes = "$($rel.name)"
+    $asset = @($rel.assets | Where-Object { $_.name -eq 'sol-tauri.exe' } | Select-Object -First 1)
+    if ($asset.Count -gt 0) {
+      $out.url = "$($asset[0].browser_download_url)"
+      $out.name = "$($asset[0].name)"
+      $out.size = [int64]$asset[0].size
+    }
+  } else {
+    $pkg = Invoke-RestMethod -Headers $h -Uri "https://raw.githubusercontent.com/$repo/main/package.json" -TimeoutSec 15
+    if ($pkg.version) { $out.latest = "$($pkg.version)" }
+  }
+} catch {
+  $out.error = "$($_.Exception.Message)"
+}
+$out | ConvertTo-Json -Compress
+"#;
+
+const UPDATE_DOWNLOAD_PS1: &str = r#"param([string]$Url, [string]$Out)
+$ErrorActionPreference = 'Stop'
+$ProgressPreference = 'SilentlyContinue'
+try { [Net.ServicePointManager]::SecurityProtocol = [Net.SecurityProtocolType]::Tls12 } catch { }
+Invoke-WebRequest -Headers @{ 'User-Agent' = 'sol-benchmark' } -Uri $Url -OutFile $Out -TimeoutSec 600
+if (-not (Test-Path -LiteralPath $Out)) { throw 'Download failed' }
+"#;
+
+fn cmp_ver(a: &str, b: &str) -> std::cmp::Ordering {
+    fn parts(s: &str) -> Vec<u64> {
+        s.trim_start_matches('v')
+            .split(|c: char| !c.is_ascii_digit())
+            .filter(|x| !x.is_empty())
+            .take(3)
+            .map(|x| x.parse().unwrap_or(0))
+            .collect()
+    }
+    let (pa, pb) = (parts(a), parts(b));
+    for i in 0..3 {
+        let x = *pa.get(i).unwrap_or(&0);
+        let y = *pb.get(i).unwrap_or(&0);
+        if x != y {
+            return x.cmp(&y);
+        }
+    }
+    std::cmp::Ordering::Equal
+}
+
+fn run_ps_script(
+    root: &Path,
+    name: &str,
+    script: &str,
+    args: &[String],
+) -> Result<String, String> {
+    let dir = root.join("updates");
+    fs::create_dir_all(&dir).map_err(|e| e.to_string())?;
+    let path = dir.join(name);
+    fs::write(&path, script).map_err(|e| e.to_string())?;
+    let mut cmd = Command::new("powershell.exe");
+    cmd.args([
+        "-NoProfile",
+        "-ExecutionPolicy",
+        "Bypass",
+        "-File",
+        &path.to_string_lossy(),
+    ]);
+    for a in args {
+        cmd.arg(a);
+    }
+    cmd.stdin(Stdio::null());
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        cmd.creation_flags(0x08000000);
+    }
+    let out = cmd.output().map_err(|e| e.to_string())?;
+    let stdout = String::from_utf8_lossy(&out.stdout).to_string();
+    let stderr = String::from_utf8_lossy(&out.stderr).to_string();
+    if !out.status.success() {
+        let msg = if stderr.trim().is_empty() {
+            stdout.trim().to_string()
+        } else {
+            stderr.trim().to_string()
+        };
+        return Err(if msg.is_empty() {
+            format!("PowerShell exited with {:?}", out.status.code())
+        } else {
+            msg
+        });
+    }
+    Ok(stdout)
+}
+
+fn check_update(root: &Path) -> Value {
+    let cur = VERSION;
+    let script = UPDATE_CHECK_PS1.replace("__REPO__", APP_REPO);
+    match run_ps_script(root, "check-update.ps1", &script, &[]) {
+        Ok(out) => {
+            let line = out
+                .lines()
+                .rev()
+                .find(|l| l.trim_start().starts_with('{'))
+                .unwrap_or("")
+                .trim()
+                .to_string();
+            match serde_json::from_str::<Value>(&line) {
+                Ok(v) => {
+                    let latest = v.get("latest").and_then(|x| x.as_str()).unwrap_or("").to_string();
+                    let available = !latest.is_empty() && cmp_ver(&latest, cur) == std::cmp::Ordering::Greater;
+                    json!({
+                        "current": cur,
+                        "latest": latest,
+                        "available": available,
+                        "url": v.get("url").and_then(|x| x.as_str()).unwrap_or(""),
+                        "name": v.get("name").and_then(|x| x.as_str()).unwrap_or(""),
+                        "size": v.get("size").and_then(|x| x.as_u64()).unwrap_or(0),
+                        "notes": v.get("notes").and_then(|x| x.as_str()).unwrap_or(""),
+                        "error": v.get("error").and_then(|x| x.as_str()).unwrap_or("")
+                    })
+                }
+                Err(_) => json!({ "current": cur, "latest": "", "available": false, "error": "bad_response" }),
+            }
+        }
+        Err(e) => json!({ "current": cur, "latest": "", "available": false, "error": "check_failed", "message": e }),
+    }
+}
+
+// Downloads the new exe, starts a small cmd that waits for this process to exit,
+// copies the new exe over this one and starts it again. Exits this process on success.
+fn apply_update(root: &Path, url: &str) -> Result<(), String> {
+    if !url.starts_with("https://") {
+        return Err("Bad update URL.".into());
+    }
+    let dir = root.join("updates");
+    fs::create_dir_all(&dir).map_err(|e| e.to_string())?;
+    let new_exe = dir.join("sol-update.exe");
+    let _ = fs::remove_file(&new_exe);
+    let new_exe_s = new_exe.to_string_lossy().to_string();
+    run_ps_script(
+        root,
+        "download-update.ps1",
+        UPDATE_DOWNLOAD_PS1,
+        &["-Url".into(), url.to_string(), "-Out".into(), new_exe_s],
+    )?;
+    let sz = fs::metadata(&new_exe).map(|m| m.len()).unwrap_or(0);
+    if sz < 200_000 {
+        let _ = fs::remove_file(&new_exe);
+        return Err(format!("The update file is too small ({} bytes).", sz));
+    }
+    let old_exe = std::env::current_exe().map_err(|e| e.to_string())?;
+    let pid = std::process::id();
+    let bat = dir.join("apply-update.cmd");
+    let script = format!(
+        "@echo off\r\nsetlocal\r\nset \"NEW={new}\"\r\nset \"OLD={old}\"\r\nset /a n=0\r\n:wait\r\ntasklist /FI \"PID eq {pid}\" 2>nul | find \"{pid}\" >nul\r\nif errorlevel 1 goto gone\r\nset /a n+=1\r\nif %n% GEQ 120 goto gone\r\ntimeout /t 1 /nobreak >nul\r\ngoto wait\r\n:gone\r\ncopy /Y \"%NEW%\" \"%OLD%\" >nul 2>&1\r\nif not errorlevel 1 goto copied\r\ntimeout /t 2 /nobreak >nul\r\ncopy /Y \"%NEW%\" \"%OLD%\" >nul 2>&1\r\n:copied\r\nstart \"\" \"%OLD%\"\r\ndel /Q \"%NEW%\" >nul 2>&1\r\ndel /Q \"%~f0\" >nul 2>&1\r\n",
+        new = new_exe.to_string_lossy(),
+        old = old_exe.to_string_lossy(),
+        pid = pid
+    );
+    fs::write(&bat, script).map_err(|e| e.to_string())?;
+    let mut cmd = Command::new("cmd.exe");
+    cmd.args(["/C", "start", "", "/min", "cmd.exe", "/C", &bat.to_string_lossy()]);
+    cmd.stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::null());
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        cmd.creation_flags(0x08000000);
+    }
+    cmd.spawn().map_err(|e| e.to_string())?;
+    thread::sleep(std::time::Duration::from_millis(600));
+    std::process::exit(0);
+}
+
 
 fn app_root() -> PathBuf {
     if let Ok(local) = std::env::var("LOCALAPPDATA") {
@@ -353,7 +544,12 @@ fn state_payload(st: &AppState) -> Value {
         },
         "builds": builds,
         "allQueuedDone": false,
-        "job": job
+        "job": job,
+        "update": {
+            "installing": st.update.lock().unwrap().installing,
+            "error": st.update.lock().unwrap().error,
+            "version": st.update.lock().unwrap().version
+        }
     })
 }
 
@@ -844,6 +1040,42 @@ fn api_call(
         });
         return json!({ "status": 200, "body": { "ok": true } });
     }
+    if m == "GET" && route == "/api/update/check" {
+        return json!({ "status": 200, "body": check_update(&state.root) });
+    }
+    if route == "/api/update/install" && m == "POST" {
+        if state.job.lock().unwrap().running {
+            return json!({ "status": 400, "body": { "error": "job_running" } });
+        }
+        if state.update.lock().unwrap().installing {
+            return json!({ "status": 400, "body": { "error": "update_busy" } });
+        }
+        let chk = check_update(&state.root);
+        let latest = chk.get("latest").and_then(|x| x.as_str()).unwrap_or("").to_string();
+        if !chk.get("available").and_then(|x| x.as_bool()).unwrap_or(false) {
+            return json!({ "status": 400, "body": { "error": "no_update", "current": VERSION, "latest": latest } });
+        }
+        let url = chk.get("url").and_then(|x| x.as_str()).unwrap_or("").to_string();
+        if url.is_empty() {
+            return json!({ "status": 400, "body": { "error": "no_asset", "latest": latest } });
+        }
+        {
+            let mut u = state.update.lock().unwrap();
+            u.installing = true;
+            u.error.clear();
+            u.version = latest.clone();
+        }
+        let root = state.root.clone();
+        let upd = Arc::clone(&state.update);
+        thread::spawn(move || {
+            if let Err(e) = apply_update(&root, &url) {
+                let mut u = upd.lock().unwrap();
+                u.installing = false;
+                u.error = e;
+            }
+        });
+        return json!({ "status": 200, "body": { "ok": true, "latest": latest } });
+    }
     if route == "/api/builds/import" && m == "POST" {
         let cfg = state.config.lock().unwrap().clone();
         let kit_dir = PathBuf::from(&cfg.kit_path);
@@ -1094,6 +1326,7 @@ pub fn run() {
             config: Mutex::new(cfg),
             job: Arc::new(Mutex::new(JobState::default())),
             child: Arc::new(Mutex::new(None)),
+            update: Arc::new(Mutex::new(UpdateState::default())),
         })
         .invoke_handler(tauri::generate_handler![api_call])
         .run(tauri::generate_context!())

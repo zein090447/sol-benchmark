@@ -573,7 +573,54 @@
         '</div>' +
       '</div>';
 
-    return pageHead('settings') + appearanceCard + prefsCard;
+    const uc = Sol.state.updateCheck;
+    const up = d.update || {};
+    const cur = d.version || (uc && uc.current) || '';
+    const busy = !!(Sol.state.updateBusy || up.installing);
+    let updateStatus = '';
+    let updateLatest = '';
+    let updateBtns = '';
+    const checkBtn = '<button type="button" class="btn btn-outline btn-sm" data-action="check-update"' + (busy ? ' disabled' : '') + '>' + ic('refresh') + '<span>' + esc(t(Sol.state.updateBusy && !up.installing ? 'update_checking' : 'update_check')) + '</span></button>';
+    if (up.installing) {
+      updateStatus = t('update_installing', { version: up.version || (uc && uc.latest) || '' });
+    } else if (up.error) {
+      updateStatus = t('update_failed') + ' ' + up.error;
+      updateBtns = checkBtn;
+    } else if (Sol.state.updateBusy && !uc) {
+      updateStatus = t('update_checking');
+      updateBtns = checkBtn;
+    } else if (!uc) {
+      updateStatus = t('update_idle');
+      updateBtns = checkBtn;
+    } else if (uc.error) {
+      updateStatus = t('update_failed');
+      updateBtns = checkBtn;
+    } else if (uc.available) {
+      if (uc.url) {
+        updateStatus = t('update_available', { version: uc.latest });
+        updateBtns = '<button type="button" class="btn btn-accent btn-sm" data-action="install-update"' + (Sol.state.updateBusy ? ' disabled' : '') + '>' + ic('download') + '<span>' + esc(t('update_install')) + '</span></button>' + checkBtn;
+      } else {
+        updateStatus = t('update_no_file', { version: uc.latest });
+        updateBtns = checkBtn;
+      }
+    } else {
+      updateStatus = t('update_latest', { version: cur });
+      updateBtns = checkBtn;
+    }
+    if (uc && uc.latest) updateLatest = '<div class="setting-desc">' + esc(t('update_current', { current: cur, latest: uc.latest })) + '</div>';
+
+    const updateCard =
+      '<div class="card pad" style="margin-top:20px">' +
+        '<div class="card-head-row">' +
+          '<div><h2 class="card-title">' + esc(t('update_title')) + '</h2><p class="card-desc">' + esc(t('update_desc')) + '</p></div>' +
+        '</div>' +
+        '<div class="setting-row">' +
+          '<div class="setting-info"><div class="setting-name">' + esc(t('update_name')) + '</div><div class="setting-desc" id="updateStatus">' + esc(updateStatus) + '</div>' + updateLatest + '</div>' +
+          '<div class="setting-control">' + updateBtns + '</div>' +
+        '</div>' +
+      '</div>';
+
+    return pageHead('settings') + appearanceCard + updateCard + prefsCard;
   }
 
   Sol.views = { home: home, kit: kit, builds: builds, settings: settings };

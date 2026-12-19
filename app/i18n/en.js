@@ -87,5 +87,19 @@
   discard_title: 'Discard unsaved changes?', discard_text: "Your edits to queue.txt haven't been saved. Reload the file from the kit folder?", discard: 'Discard changes',
   report_title: 'Benchmark report', report_new_tab: 'Open in new tab', view_report: 'View report',
   empty_builds_title: 'No builds yet', empty_builds_sub: 'Import a repository from GitHub or add a local build to get started.',
-  install_hint: "Install and Update open the kit's own Setup window.", picker_home: 'Home folder', not_set: 'Not set'
+  install_hint: "Install and Update open the kit's own Setup window.", picker_home: 'Home folder', not_set: 'Not set',
+  update_title: 'App updates', update_desc: 'Get the newest version of sol from GitHub.',
+  update_name: 'sol for Windows', update_check: 'Check for updates', update_checking: 'Checking…',
+  update_idle: 'Open this page to check for updates.',
+  update_latest: 'You have the latest version ({version}).',
+  update_current: 'Installed: {current} · Latest on GitHub: {latest}',
+  update_available: 'Version {version} is available.',
+  update_install: 'Install update',
+  update_installing: 'Installing sol {version}. The app will close and start again.',
+  update_no_file: 'Version {version} is on GitHub, but it has no update file yet. Try again later.',
+  update_starting: 'Update found. Downloading and installing…',
+  update_failed: "Couldn't check for updates. Check your internet connection and try again.",
+  update_busy: 'An update is already installing.',
+  update_uptodate_toast: 'sol is up to date ({version}).',
+  update_available_toast: 'sol {version} is available. Open Settings to install it.'
 };

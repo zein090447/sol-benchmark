@@ -27,7 +27,7 @@
     const nameEl = document.getElementById('sideKitName');
     if (nameEl) nameEl.textContent = kit.valid ? (kit.activeKitLabel && kit.activeKitLabel !== 'Not set' ? kit.activeKitLabel : t('not_set')) : t('not_set');
     const verEl = document.getElementById('sideVersion');
-    if (verEl) verEl.textContent = 'v' + (state.data.version || '1.4.0');
+    if (verEl) verEl.textContent = 'v' + (state.data.version || '1.5.0');
   }
 
   function renderNotReady() {
@@ -783,8 +783,71 @@
     return true;
   }
 
+  async function checkForUpdate(manual) {
+    if (state.updateBusy) return;
+    state.updateBusy = true;
+    if (state.route === 'settings') render();
+    let data = null;
+    try {
+      const res = await Sol.api('GET', '/api/update/check');
+      data = res.data || null;
+    } catch (e) { data = null; }
+    state.updateBusy = false;
+    state.updateChecked = true;
+    state.updateCheck = data || { current: (state.data && state.data.version) || '', latest: '', available: false, error: 'check_failed' };
+    if (state.route === 'settings') render();
+    if (manual) {
+      if (state.updateCheck.error) Sol.toast(t('update_failed'), { tone: 'bad' });
+      else if (state.updateCheck.available) Sol.toast(t('update_available_toast', { version: state.updateCheck.latest }));
+      else Sol.toast(t('update_uptodate_toast', { version: state.updateCheck.current || (state.data && state.data.version) || '' }));
+    }
+  }
+
+  async function installAppUpdate() {
+    if (state.updateBusy) return;
+    state.updateBusy = true;
+    if (state.route === 'settings') render();
+    const res = await Sol.post('/api/update/install', {});
+    state.updateBusy = false;
+    if (!res.ok) {
+      const err = res.data && res.data.error;
+      if (err === 'job_running') Sol.toast(t('err_job_running'), { tone: 'bad' });
+      else if (err === 'update_busy') Sol.toast(t('update_busy'), { tone: 'bad' });
+      else if (err === 'no_update') Sol.toast(t('update_uptodate_toast', { version: (res.data && res.data.current) || (state.data && state.data.version) || '' }));
+      else if (err === 'no_asset') Sol.toast(t('update_no_file', { version: (res.data && res.data.latest) || '' }), { tone: 'bad' });
+      else Sol.toast((res.data && res.data.message) || t('update_failed'), { tone: 'bad' });
+      if (state.route === 'settings') render();
+      return;
+    }
+    Sol.toast(t('update_starting'));
+    if (res.data && res.data.reloading) {
+      setTimeout(function () { location.reload(); }, 3500);
+      return;
+    }
+    if (window.__solUpdateTimer) clearInterval(window.__solUpdateTimer);
+    window.__solUpdateTimer = setInterval(async function () {
+      const st = await Sol.api('GET', '/api/state');
+      if (!st || !st.ok || !st.data) return;
+      state.data = st.data;
+      if (state.route === 'settings') render();
+      const up = st.data.update || {};
+      if (!up.installing) {
+        clearInterval(window.__solUpdateTimer);
+        window.__solUpdateTimer = null;
+        if (up.error) Sol.toast(t('update_failed') + ' ' + up.error, { tone: 'bad' });
+      }
+    }, 2000);
+  }
+
   function bindSettings() {
     const root = view();
+    root.querySelectorAll('[data-action="check-update"]').forEach(function (b) {
+      b.addEventListener('click', function () { checkForUpdate(true); });
+    });
+    root.querySelectorAll('[data-action="install-update"]').forEach(function (b) {
+      b.addEventListener('click', function () { installAppUpdate(); });
+    });
+    if (!state.updateChecked && !state.updateBusy) checkForUpdate(false);
     root.querySelectorAll('[data-action="set-theme"]').forEach(function (b) {
       b.addEventListener('click', function () { setTheme(b.getAttribute('data-value')); });
     });

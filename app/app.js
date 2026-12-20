@@ -10,6 +10,7 @@
 
   let pollTimer = null;
   let setupPending = false;
+  let enterTimer = null;
 
   const view = function () { return document.getElementById('view'); };
 
@@ -27,7 +28,7 @@
     const nameEl = document.getElementById('sideKitName');
     if (nameEl) nameEl.textContent = kit.valid ? (kit.activeKitLabel && kit.activeKitLabel !== 'Not set' ? kit.activeKitLabel : t('not_set')) : t('not_set');
     const verEl = document.getElementById('sideVersion');
-    if (verEl) verEl.textContent = 'v' + (state.data.version || '1.5.2');
+    if (verEl) verEl.textContent = 'v' + (state.data.version || '1.5.3');
   }
 
   function renderNotReady() {
@@ -66,6 +67,10 @@
     });
     view().innerHTML = Sol.views[state.route]();
     bindRoute();
+    const routeChanged = state._renderedRoute !== state.route;
+    state._renderedRoute = state.route;
+    if (routeChanged) playEnter();
+    if (state.route === 'home') enhanceHome(routeChanged);
     state._jobSig = jobSig(state.job || {});
   }
 
@@ -74,6 +79,77 @@
     else if (state.route === 'kit') bindKit();
     else if (state.route === 'builds') bindBuilds();
     else if (state.route === 'settings') bindSettings();
+  }
+
+  /* ---------------- motion (entrance, stat count-up, chart draw) ---------------- */
+
+  function playEnter() {
+    const el = view();
+    if (!el) return;
+    el.classList.remove('view-enter');
+    void el.offsetWidth;
+    el.classList.add('view-enter');
+    clearTimeout(enterTimer);
+    enterTimer = setTimeout(function () {
+      el.classList.remove('view-enter');
+      enterTimer = null;
+    }, 1200);
+  }
+
+  function enhanceHome(force) {
+    const el = view();
+    if (!el) return;
+    animateStats(el, force);
+    animateChart(el, force);
+  }
+
+  function animateStats(root, force) {
+    const nums = root.querySelectorAll('.stat-num');
+    if (!nums.length) return;
+    const shown = state._shownStats || (state._shownStats = []);
+    nums.forEach(function (el, i) {
+      const target = Number(el.getAttribute('data-value'));
+      const digits = Number(el.getAttribute('data-digits')) || 0;
+      if (!isFinite(target)) return;
+      const from = force || typeof shown[i] !== 'number' ? 0 : shown[i];
+      shown[i] = target;
+      if (Math.abs(target - from) < 0.005) {
+        el.textContent = Sol.fmtNum(target, digits);
+        return;
+      }
+      const t0 = performance.now();
+      const dur = force ? 820 : 640;
+      el.textContent = Sol.fmtNum(from, digits);
+      const step = function (now) {
+        if (!el.isConnected) return;
+        const p = Math.min(1, (now - t0) / dur);
+        const e = 1 - Math.pow(1 - p, 3);
+        el.textContent = Sol.fmtNum(from + (target - from) * e, digits);
+        if (p < 1) requestAnimationFrame(step);
+      };
+      requestAnimationFrame(step);
+    });
+  }
+
+  function animateChart(root, force) {
+    const card = root.querySelector('.chart-card');
+    if (!card) return;
+    const line = card.querySelector('.line');
+    if (!line) return;
+    const key = line.getAttribute('d') ||
+      [line.getAttribute('x1'), line.getAttribute('y1'), line.getAttribute('x2'), line.getAttribute('y2')].join(',');
+    const same = !force && state._chartD === key;
+    state._chartD = key;
+    card.classList.remove('chart-drawn');
+    if (same) {
+      card.classList.add('chart-instant');
+    } else {
+      card.classList.remove('chart-instant');
+      void line.getBoundingClientRect(); // flush the undrawn state so the clip transition runs
+      requestAnimationFrame(function () {
+        card.classList.add('chart-drawn');
+      });
+    }
   }
 
   /* ---------------- state helpers ---------------- */
@@ -232,6 +308,7 @@
     if (state.route === 'home') {
       view().innerHTML = Sol.views.home();
       bindHome();
+      enhanceHome(false);
       state._jobSig = jobSig(state.job || {});
     } else {
       render();

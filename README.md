@@ -56,10 +56,9 @@ game and pick the builds you want to bench.
 3. **While it runs** — Home shows progress and a stop button (the bench finishes the
    run it's on, then stops). *Live log* shows the kit's output and per-run progress.
 4. **After** — sol opens/exports an HTML report for the last run to your results folder
-   (default `C:\sol\Results`), and Home switches from preview data to your real results.
+   (default `C:\sol\Results`), and Home shows the latest run's stats and frametime graph.
 
-Until the kit records its first result, Home shows clearly-labeled **preview data** so
-you can see what the screens will look like.
+Until the kit records its first result, Home shows an empty state explaining what to do next.
 
 ## Repo layout
 

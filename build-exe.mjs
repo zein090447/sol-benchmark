@@ -40,9 +40,9 @@ function walk(dir, base, out) {
 }
 
 const assets = [
-  ...walk(path.join(ROOT, 'app'), path.join(ROOT, 'app')),
-  ...walk(path.join(ROOT, 'kit'), path.join(ROOT, 'kit'))
-].filter((a) => !a.key.startsWith('screenshot.png')); // README-only image, not needed at runtime
+  ...walk(path.join(ROOT, 'app'), ROOT),
+  ...walk(path.join(ROOT, 'kit'), ROOT)
+].filter((a) => !a.key.startsWith('app/screenshot.png')); // README-only image, not needed at runtime
 
 const assetsMap = {};
 for (const a of assets) assetsMap[a.key] = a.file;
@@ -65,16 +65,17 @@ const SEA_ROOT = require('path').dirname(process.execPath);
     for (const key of sea.getAssetKeys()) {
       const dest = path.join(SEA_ROOT, key);
       try {
+        const data = Buffer.from(sea.getRawAsset(key));
         // Keep settings, results and edits; update app and kit code files when they changed.
         const userFile = key === 'kit/config.ps1' || key === 'kit/queue.txt' || key.startsWith('kit/builds/');
         if (fs.existsSync(dest)) {
           if (userFile) continue;
           try {
-            if (fs.readFileSync(dest).equals(sea.getRawAsset(key))) continue;
+            if (fs.readFileSync(dest).equals(data)) continue;
           } catch (e) { /* rewrite below */ }
         }
         fs.mkdirSync(path.dirname(dest), { recursive: true });
-        fs.writeFileSync(dest, sea.getRawAsset(key));
+        fs.writeFileSync(dest, data);
         extracted++;
       } catch (e) { /* read-only location: UI will show the kit as missing */ }
     }

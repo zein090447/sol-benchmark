@@ -68,7 +68,7 @@
       '<defs><linearGradient id="sparkFill" x1="0" y1="0" x2="0" y2="1">' +
       '<stop offset="0%" stop-color="var(--accent)" stop-opacity="0.34"/><stop offset="100%" stop-color="var(--accent)" stop-opacity="0.02"/>' +
       '</linearGradient></defs>' + grid +
-      '<path d="' + area + '" fill="url(#sparkFill)"/>' +
+      '<path class="area-bg" d="' + area + '" fill="url(#sparkFill)"/>' +
       '<path class="line" d="' + d + '"/></svg>';
   }
 
@@ -146,7 +146,7 @@
       detail = ic('pulse') + '<span>' + esc(queuedStats(entries)) + '</span>';
     }
 
-    return '<section class="hero-card">' +
+    return '<section class="hero-card' + (running ? (stopping ? ' hero-stopping' : ' hero-running') : '') + '">' +
       '<div class="hero-row">' +
         '<div class="hero-main">' +
           '<div class="hero-status' + runningClass + badTone + '"><span class="dot"></span><span>' + esc(eyebrow) + '</span></div>' +
@@ -180,7 +180,8 @@
       const ft = typeof latest.frameTimeMs === 'number' ? latest.frameTimeMs : (typeof avg === 'number' && avg > 0 ? 1000 / avg : null);
       const val = function (n, digits, unit) {
         return typeof n === 'number' && isFinite(n)
-          ? Sol.fmtNum(n, digits) + '<span class="stat-unit">' + esc(unit) + '</span>'
+          ? '<span class="stat-num" data-value="' + n + '" data-digits="' + digits + '">' + Sol.fmtNum(n, digits) + '</span>' +
+            '<span class="stat-unit">' + esc(unit) + '</span>'
           : '—';
       };
       const rows = runs.slice(0, 8);

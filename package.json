@@ -1,6 +1,6 @@
 {
   "name": "sol-benchmark",
-  "version": "1.5.4",
+  "version": "1.5.5",
   "private": true,
   "description": "sol - a benchmark utility for the actiVIty bench kit",
   "main": "server.js",

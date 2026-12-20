@@ -13,9 +13,10 @@ under `kit/`, so a fresh clone is ready to go.
   of recent runs. Click any run to open its report.
 - **Kit settings** — point sol at the kit folder (bundled by default), browse to another
   kit, and edit the benchmark queue (one build per line) with validation and reload guards.
-- **Builds** — manage the build library: import GitHub releases, add local builds by
-  folder reference, add/remove builds to and from the queue, and open the kit's own
-  Setup window to install or update builds.
+- **Builds** — the build library is synced from [activity.wtf](https://activity.wtf)
+  (repos, scores and benchmark info) and falls back to the kit's `builds\catalog.txt` when
+  offline. Install builds with the kit's own Setup window, add/remove queue entries, import
+  another git repo, and keep local builds by folder reference.
 - **Settings** — light/dark/system theme, accent colors (presets or any hex), UI language
   (English, Spanish, German, French), results folder, notification and auto-open-report
   toggles. Everything is saved to `data/config.json` and restored on launch.
@@ -74,6 +75,10 @@ data/           your settings (created on first run, gitignored)
 ## Notes
 
 - Settings live in `data/config.json` (gitignored). Delete that file to reset sol.
+- The build library pulls repos from `https://activity.wtf/api/builds` and caches the last
+  payload in `data\activity-builds.json` (refreshed every 10 minutes, manual refresh on the
+  Builds page, failed fetches retried at most once a minute). Offline, sol shows the kit
+  catalog instead.
 - The kit writes results under `kit\results\`, zips under `kit\zips\`, and archived
   benches under `kit\old-results\`.
 - `node server.js --no-open` starts without opening a window; the port bumps up

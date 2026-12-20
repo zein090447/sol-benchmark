@@ -28,7 +28,7 @@
     const nameEl = document.getElementById('sideKitName');
     if (nameEl) nameEl.textContent = kit.valid ? (kit.activeKitLabel && kit.activeKitLabel !== 'Not set' ? kit.activeKitLabel : t('not_set')) : t('not_set');
     const verEl = document.getElementById('sideVersion');
-    if (verEl) verEl.textContent = 'v' + (state.data.version || '1.5.3');
+    if (verEl) verEl.textContent = 'v' + (state.data.version || '1.5.4');
   }
 
   function renderNotReady() {
@@ -298,8 +298,31 @@
         if (sig !== state._jobSig) renderViewOnly();
       }
       if (changed && wasActive && !job.active) await onJobFinished(prev, job);
+      if (state.data && state.data.activity && state.data.activity.loading) await pollActivityOnce();
     } finally {
       state.pollBusy = false;
+    }
+  }
+
+  async function pollActivityOnce() {
+    if (state._activityPolling) return;
+    state._activityPolling = true;
+    try {
+      const res = await Sol.api('GET', '/api/state');
+      if (!res.ok || !res.data) return;
+      const prevAct = state.data && state.data.activity;
+      const before = {
+        loading: !!(prevAct && prevAct.loading),
+        n: ((state.data && state.data.builds) || []).length
+      };
+      state.data = res.data;
+      const after = {
+        loading: !!(res.data.activity && res.data.activity.loading),
+        n: (res.data.builds || []).length
+      };
+      if (state.route === 'builds' && (before.loading !== after.loading || before.n !== after.n)) render();
+    } finally {
+      state._activityPolling = false;
     }
   }
 
@@ -740,6 +763,37 @@
     root.querySelectorAll('[data-action="queue-remove"]').forEach(function (b) {
       b.addEventListener('click', function () { queueToggle(b.getAttribute('data-id'), 'remove', b); });
     });
+    const refreshBtn = root.querySelector('[data-action="refresh-activity"]');
+    if (refreshBtn) refreshBtn.addEventListener('click', refreshActivityList);
+  }
+
+  async function refreshActivityList() {
+    if (state._activityRefreshing) return;
+    state._activityRefreshing = true;
+    try {
+      const res = await Sol.post('/api/builds/refresh', {});
+      if (res.ok && res.data && res.data.state) acceptState(res.data.state);
+      if (state.route === 'builds') render();
+      const deadline = Date.now() + 15000;
+      while (state.data && state.data.activity && state.data.activity.loading && Date.now() < deadline) {
+        await new Promise(function (resolve) { setTimeout(resolve, 450); });
+        const st = await Sol.api('GET', '/api/state');
+        if (st.ok && st.data) state.data = st.data;
+      }
+      if (state.route === 'builds') render();
+    } finally {
+      state._activityRefreshing = false;
+    }
+    const a = (state.data && state.data.activity) || {};
+    if (!a.loading && a.status === 'ok') {
+      Sol.toast(t('sync_refreshed'));
+    } else if (a.status === 'stale') {
+      Sol.toast(t('sync_stale'));
+    } else if (a.loading) {
+      Sol.toast(t('sync_failed', { error: t('sync_loading') }), { tone: 'bad' });
+    } else {
+      Sol.toast(t('sync_failed', { error: a.error || t('sync_offline') }), { tone: 'bad' });
+    }
   }
 
   async function submitImport(ev) {

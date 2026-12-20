@@ -1,6 +1,6 @@
 [package]
 name = "sol"
-version = "1.5.3"
+version = "1.5.4"
 description = "sol - benchmark utility for the actiVIty bench kit"
 edition = "2021"
 

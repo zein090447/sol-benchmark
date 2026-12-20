@@ -422,11 +422,23 @@
 
   function buildSub(b) {
     if (b.local) return t('src_local') + ' · ' + (b.localPath || '');
-    const parts = [t(b.source === 'github' ? 'src_github' : 'src_kit')];
+    const srcKey = b.source === 'activity' ? 'src_activity' : (b.source === 'github' ? 'src_github' : 'src_kit');
+    const parts = [t(srcKey)];
+    if (b.site && b.site.author) parts.push(b.site.author);
     const vl = verLabel(b.version);
     if (vl) parts.push(vl);
     if (b.updateAvailable && b.catalogVersion) parts.push('→ ' + verLabel(b.catalogVersion));
+    if (b.cards) parts.push(b.cards);
+    if (b.site && typeof b.site.fps === 'number') parts.push(Math.round(b.site.fps * 10) / 10 + ' fps');
     return parts.join(' · ');
+  }
+
+  function siteScoreChip(b) {
+    if (!b.site || typeof b.site.score !== 'number') return '';
+    const s = b.site;
+    const tip = t('site_score', { n: s.score }) + (s.verified ? ' · ' + t('site_verified') : '');
+    return '<span class="score-chip' + (s.verified ? ' verified' : '') + '" title="' + esc(tip) + '">' +
+      (s.verified ? ic('check') : '') + esc(String(s.score)) + '</span>';
   }
 
   function buildPill(b) {
@@ -529,12 +541,18 @@
             '<tbody>' +
               list.map(function (b) {
                 const iconName = b.local ? 'folder' : b.installed ? 'cube' : 'link';
-                const titleAttr = b.local ? ' title="' + esc(b.localPath || '') + '"' : '';
+                const titleBits = [];
+                if (b.local) titleBits.push(b.localPath || '');
+                else {
+                  if (b.url) titleBits.push(b.url);
+                  if (b.site && b.site.gpu) titleBits.push(b.site.gpu);
+                }
+                const titleAttr = titleBits.length ? ' title="' + esc(titleBits.join('\n')) + '"' : '';
                 return '<tr>' +
                   '<td><div class="build-cell">' +
                     '<div class="build-icon">' + ic(iconName) + '</div>' +
                     '<div style="min-width:0">' +
-                      '<div class="build-name">' + esc(b.name || b.id) + '</div>' +
+                      '<div class="build-name"><span class="build-name-text">' + esc(b.name || b.id) + '</span>' + siteScoreChip(b) + '</div>' +
                       '<div class="build-sub"' + titleAttr + '>' + esc(buildSub(b)) + '</div>' +
                     '</div>' +
                   '</div></td>' +
@@ -548,10 +566,28 @@
         (needSetup ? '<p class="field-help" style="margin:10px 2px 0">' + esc(t('install_hint')) + '</p>' : '');
     }
 
-    return pageHead('builds') + importCard + localCard +
-      '<div class="section-head">' +
-        '<h2 class="section-title">' + esc(t('library')) + '</h2>' +
+    const act = d.activity || {};
+    const actStatus = act.loading ? 'loading' : (act.status || 'ok');
+    const syncClass = actStatus === 'ok' ? 'ok' : (actStatus === 'loading' ? 'loading' : (actStatus === 'stale' ? 'stale' : 'offline'));
+    const syncLabel = actStatus === 'ok' ? t('sync_ok') : actStatus === 'loading' ? t('sync_loading') : actStatus === 'stale' ? t('sync_stale') : t('sync_offline');
+    let syncTip = syncLabel;
+    if (act.fetchedAt) {
+      try { syncTip += ' · ' + new Date(act.fetchedAt).toLocaleString(); } catch (e) { /* ignore */ }
+    }
+    if (act.error) syncTip += ' (' + act.error + ')';
+    const syncChip =
+      '<div class="library-tools">' +
         '<span class="section-meta">' + esc(t('library_count', { n: list.length, m: installed })) + '</span>' +
+        '<span class="sync-chip sync-' + syncClass + '" title="' + esc(syncTip) + '">' +
+          '<span class="sync-dot" aria-hidden="true"></span>' + esc(syncLabel) +
+        '</span>' +
+        '<button type="button" class="icon-btn refresh-btn' + (act.loading ? ' spinning' : '') + '" data-action="refresh-activity" aria-label="' + esc(t('sync_refresh')) + '" title="' + esc(t('sync_refresh')) + '"' + (act.loading ? ' disabled' : '') + '>' + ic('refresh') + '</button>' +
+      '</div>';
+
+    return pageHead('builds') + importCard + localCard +
+      '<div class="section-head library-head">' +
+        '<h2 class="section-title">' + esc(t('library')) + '</h2>' +
+        syncChip +
       '</div>' +
       library;
   }

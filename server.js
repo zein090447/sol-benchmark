@@ -289,35 +289,267 @@ function normalizeVersion(v) {
   return String(v || '').trim().replace(/^v/i, '');
 }
 
+/* ------------------------------------------------------------------ */
+/* activity.wtf repos (build library source)                           */
+/* ------------------------------------------------------------------ */
+
+const ACTIVITY_SITE = 'https://activity.wtf';
+const ACTIVITY_API = process.env.SOL_ACTIVITY_API || (ACTIVITY_SITE + '/api/builds');
+const ACTIVITY_CACHE_FILE = path.join(DATA_DIR, 'activity-builds.json');
+const ACTIVITY_TTL_MS = 10 * 60 * 1000;
+const ACTIVITY_RETRY_MS = 60 * 1000;
+const ACTIVITY_TIMEOUT_MS = 8000;
+
+const activity = {
+  payload: null,
+  sites: [],
+  fetchedAt: 0,
+  fetchedAtIso: '',
+  error: '',
+  loaded: false,
+  lastAttempt: 0
+};
+let activityFetch = null;
+
+function normRepoUrl(u) {
+  return String(u || '').trim().replace(/\/+$/, '').replace(/\.git$/i, '').toLowerCase();
+}
+
+function normalizeSiteBuilds(payload) {
+  const list = payload && Array.isArray(payload.builds) ? payload.builds : [];
+  const out = [];
+  const seen = new Set();
+  for (const b of list) {
+    if (!b || !b.id || b.removedAt) continue;
+    const repo = b.repo || {};
+    if (repo.kind === 'untracked') continue;
+    const url = String(b.repoUrl || repo.webUrl || '').trim();
+    if (!url || !/^https?:\/\//i.test(url)) continue;
+    const id = slugify(b.id);
+    if (!id || seen.has(id)) continue;
+    seen.add(id);
+    const vendors = Array.isArray(b.vendors) ? b.vendors : [];
+    const cards = vendors.map((v) => (v === 'nvidia' ? 'NVIDIA' : v === 'amd' ? 'AMD' : String(v).toUpperCase())).join(', ');
+    const cfs = Array.isArray(b.consoleFps) ? b.consoleFps : [];
+    const pickConsole = (key) => {
+      const hit = cfs.find((x) => x && x.console === key && typeof x.fps === 'number');
+      return hit ? hit.fps : null;
+    };
+    let host = String(b.repoHost || repo.host || '');
+    if (!host) { try { host = new URL(url).hostname; } catch (e) { host = ''; } }
+    out.push({
+      id,
+      name: String(b.name || b.id),
+      author: String(b.author || ''),
+      url,
+      host,
+      repoKind: String(repo.kind || ''),
+      cards,
+      vendors,
+      rank: typeof b.rank === 'number' ? b.rank : null,
+      score: b.score && typeof b.score.value === 'number' ? b.score.value : null,
+      scoreDelta: typeof b.scoreDelta === 'number' ? b.scoreDelta : 0,
+      verified: !!b.verified,
+      status: String(b.status || ''),
+      fps: b.benchmark && typeof b.benchmark.avgFps === 'number' ? b.benchmark.avgFps : null,
+      gpu: b.benchmark && b.benchmark.gpu ? String(b.benchmark.gpu) : '',
+      seriesS: pickConsole('series-s'),
+      seriesX: pickConsole('series-x'),
+      benchedVersion: b.fair && b.fair.integrity && b.fair.integrity.version ? String(b.fair.integrity.version) : '',
+      stars: repo && typeof repo.stars === 'number' ? repo.stars : null,
+      summary: String(b.summary || ''),
+      updatedAt: String(b.updatedAt || '')
+    });
+  }
+  out.sort((a, b) => {
+    const ra = a.rank == null ? 9999 : a.rank;
+    const rb = b.rank == null ? 9999 : b.rank;
+    return ra - rb;
+  });
+  return out;
+}
+
+function applyActivityPayload(payload, fetchedAtIso, fromCache) {
+  activity.payload = payload;
+  activity.sites = normalizeSiteBuilds(payload);
+  activity.fetchedAtIso = fetchedAtIso || '';
+  activity.fetchedAt = fetchedAtIso ? (Date.parse(fetchedAtIso) || Date.now()) : 0;
+  activity.loaded = true;
+  if (!fromCache) activity.error = '';
+}
+
+function loadActivityCache() {
+  const data = readJson(ACTIVITY_CACHE_FILE);
+  if (!data) return;
+  const payload = data.payload && typeof data.payload === 'object'
+    ? data.payload
+    : (Array.isArray(data.builds) ? { builds: data.builds } : null);
+  if (!payload || !Array.isArray(payload.builds)) return;
+  applyActivityPayload(payload, data.fetchedAt || '', true);
+}
+
+function activitySites() {
+  return activity.sites && activity.sites.length ? activity.sites : [];
+}
+
+function activityIsStale() {
+  return !activity.fetchedAt || (Date.now() - activity.fetchedAt) > ACTIVITY_TTL_MS;
+}
+
+function refreshActivity() {
+  if (activityFetch) return activityFetch;
+  activity.lastAttempt = Date.now();
+  activityFetch = (async () => {
+    try {
+      const buf = await httpGetBuffer(ACTIVITY_API, {
+        timeoutMs: ACTIVITY_TIMEOUT_MS,
+        headers: { 'User-Agent': 'sol-benchmark', Accept: 'application/json' }
+      });
+      let data;
+      try { data = JSON.parse(buf.toString('utf8').replace(/^\uFEFF/, '')); } catch (e) { throw new Error('bad_response'); }
+      if (!data || !Array.isArray(data.builds)) throw new Error('bad_response');
+      const fetchedAt = new Date().toISOString();
+      applyActivityPayload(data, fetchedAt, false);
+      try {
+        fs.mkdirSync(DATA_DIR, { recursive: true });
+        fs.writeFileSync(ACTIVITY_CACHE_FILE, JSON.stringify({ fetchedAt, payload: data }), 'utf8');
+      } catch (e) { /* read-only location: keep in memory */ }
+    } catch (e) {
+      activity.error = (e && e.message) || String(e);
+    } finally {
+      activityFetch = null;
+    }
+    return activity;
+  })();
+  return activityFetch;
+}
+
+function ensureActivityFresh(force) {
+  if (!activityIsStale() && !force) return;
+  if (activityFetch) return;
+  if (!force && activity.lastAttempt && (Date.now() - activity.lastAttempt) < ACTIVITY_RETRY_MS) return;
+  refreshActivity();
+}
+
+function activityMeta() {
+  const has = !!(activity.loaded && activity.payload);
+  const loading = !!activityFetch;
+  let status = 'loading';
+  if (has) status = activity.error ? 'stale' : 'ok';
+  else if (activity.error && !loading) status = 'offline';
+  return {
+    source: 'activity.wtf',
+    url: ACTIVITY_SITE,
+    status,
+    loading,
+    fetchedAt: activity.fetchedAtIso || null,
+    count: activitySites().length,
+    error: activity.error || ''
+  };
+}
+
+function findActivitySite(id) {
+  return activitySites().find((s) => s.id === id) || null;
+}
+
+function siteMeta(s) {
+  return {
+    id: s.id,
+    rank: s.rank,
+    score: s.score,
+    scoreDelta: s.scoreDelta,
+    verified: s.verified,
+    status: s.status,
+    author: s.author,
+    fps: s.fps,
+    gpu: s.gpu,
+    seriesS: s.seriesS,
+    seriesX: s.seriesX,
+    benchedVersion: s.benchedVersion,
+    host: s.host,
+    repoKind: s.repoKind,
+    stars: s.stars,
+    page: ACTIVITY_SITE + '/builds/' + encodeURIComponent(s.id)
+  };
+}
+
 function buildLibrary(kit) {
   const queueIds = new Set(kit.queueEntries.map((e) => e.id));
   const installed = kit.installed || {};
   const seen = new Set();
   const items = [];
-  for (const c of kit.catalog || []) {
-    const info = installed[c.id] || null;
+  const siteList = activitySites();
+
+  const pushCatalogItem = (c, site) => {
+    if (seen.has(c.id)) return;
     seen.add(c.id);
+    const info = installed[c.id] || null;
     items.push({
       id: c.id,
-      name: (info && info.display) || c.name || c.id,
+      name: (info && info.display) || (site && site.name) || c.name || c.id,
       version: (info && info.version) || c.version || '',
       catalogVersion: c.version || '',
-      url: c.url || '',
-      cards: c.cards || '',
-      launcher: c.launcher || 'auto',
+      url: (site && site.url) || c.url || '',
+      cards: (site && site.cards) || c.cards || '',
+      launcher: (info && info.launcher) || c.launcher || 'auto',
       installed: !!info,
       inQueue: queueIds.has(c.id),
       local: false,
       localPath: '',
-      source: info ? 'kit' : 'github',
+      source: site ? 'activity' : 'kit',
       family: info ? info.family : '',
       rayTracing: info ? info.rayTracing : '',
       fairReadback: info ? !!info.fairReadback : false,
-      updateAvailable: !!(info && c.version && normalizeVersion(info.version) !== normalizeVersion(c.version))
+      updateAvailable: !!(info && c.version && normalizeVersion(info.version) !== normalizeVersion(c.version)),
+      site: site ? siteMeta(site) : null
     });
+  };
+
+  if (siteList.length) {
+    const catalogByUrl = new Map();
+    const catalogById = new Map();
+    for (const c of kit.catalog || []) {
+      catalogById.set(c.id, c);
+      if (c.url) catalogByUrl.set(normRepoUrl(c.url), c);
+    }
+    for (const s of siteList) {
+      const c = catalogByUrl.get(normRepoUrl(s.url)) || catalogById.get(s.id) || null;
+      if (c) { pushCatalogItem(c, s); continue; }
+      if (seen.has(s.id)) continue;
+      seen.add(s.id);
+      const info = installed[s.id] || null;
+      items.push({
+        id: s.id,
+        name: (info && info.display) || s.name || s.id,
+        version: (info && info.version) || '',
+        catalogVersion: '',
+        url: s.url,
+        cards: s.cards || '',
+        launcher: (info && info.launcher) || 'auto',
+        installed: !!info,
+        inQueue: queueIds.has(s.id),
+        local: false,
+        localPath: '',
+        source: 'activity',
+        family: info ? info.family : '',
+        rayTracing: info ? info.rayTracing : '',
+        fairReadback: info ? !!info.fairReadback : false,
+        updateAvailable: false,
+        site: siteMeta(s)
+      });
+    }
+    for (const c of kit.catalog || []) {
+      if (seen.has(c.id)) continue;
+      if (siteList.some((s) => normRepoUrl(s.url) === normRepoUrl(c.url))) continue;
+      pushCatalogItem(c, null);
+    }
+  } else {
+    for (const c of kit.catalog || []) pushCatalogItem(c, null);
   }
+
   for (const name of Object.keys(installed)) {
     if (seen.has(name)) continue;
+    seen.add(name);
     const info = installed[name];
     items.push({
       id: name,
@@ -335,11 +567,13 @@ function buildLibrary(kit) {
       family: info.family || '',
       rayTracing: info.rayTracing || '',
       fairReadback: !!info.fairReadback,
-      updateAvailable: false
+      updateAvailable: false,
+      site: null
     });
   }
   for (const l of config.localBuilds || []) {
     if (seen.has(l.id)) continue;
+    seen.add(l.id);
     items.push({
       id: l.id,
       name: l.name,
@@ -356,11 +590,23 @@ function buildLibrary(kit) {
       family: '',
       rayTracing: '',
       fairReadback: false,
-      updateAvailable: false
+      updateAvailable: false,
+      site: null
     });
   }
   return items;
 }
+
+function buildDisplayName(kit, id) {
+  if (kit && kit.installed && kit.installed[id]) return kit.installed[id].display || id;
+  const c = ((kit && kit.catalog) || []).find((x) => x.id === id);
+  if (c) return c.name || c.id;
+  const s = findActivitySite(id);
+  return (s && s.name) || prettify(id);
+}
+
+loadActivityCache();
+ensureActivityFresh();
 
 /* ------------------------------------------------------------------ */
 /* Results                                                             */
@@ -489,11 +735,7 @@ function loadResults(kit) {
     return runs;
   }
   const done = new Set(listLines(readText(path.join(dir, 'done.txt'))));
-  const displayName = (id) => {
-    if (kit.installed && kit.installed[id]) return kit.installed[id].display || id;
-    const c = (kit.catalog || []).find((x) => x.id === id);
-    return c ? c.name || c.id : prettify(id);
-  };
+  const displayName = (id) => buildDisplayName(kit, id);
   for (const name of folders) {
     const runDir = path.join(dir, name);
     const site = readJson(path.join(runDir, 'site.json'));
@@ -554,12 +796,7 @@ function collectRunDetail(kit, id) {
   const runInfo = readJson(path.join(kit.path, 'results', 'run-info.json'));
   const m = id.match(/^(.*)-(ss|sx)(?:-.*)?$/);
   const buildId = m ? m[1] : id;
-  let title = prettify(buildId);
-  if (kit.installed && kit.installed[buildId]) title = kit.installed[buildId].display || title;
-  else {
-    const c = (kit.catalog || []).find((x) => x.id === buildId);
-    if (c) title = c.name || title;
-  }
+  const title = buildDisplayName(kit, buildId);
   const consoleLabel = m && m[2] === 'ss' ? 'Series S' : m && m[2] === 'sx' ? 'Series X' : '';
   const started = parseLocalDate((open && open.started) || (prologue && prologue.started));
   let shots = [];
@@ -1276,12 +1513,45 @@ function ensureKitBuildsDir(kitRoot, buildsDir) {
   fs.writeFileSync(cfgPath, text, 'utf8');
 }
 
+function ensureCatalogForBuild(kit, rawId, rawUrl, rawName) {
+  const id = String(rawId || '').trim();
+  if (!id) return { error: 'missing_build_info' };
+  const site = findActivitySite(id);
+  const url = String((site && site.url) || rawUrl || '').trim();
+  let entry = (kit.catalog || []).find((c) => c.id === id) || null;
+  if (!entry && url) {
+    const clean = normRepoUrl(url);
+    entry = (kit.catalog || []).find((c) => normRepoUrl(c.url) === clean) || null;
+  }
+  if (entry) return { entry };
+  if (!url) return { error: 'not_in_catalog' };
+  let u;
+  try { u = new URL(url); } catch (e) { return { error: 'invalid_url' }; }
+  if (!/^https?:$/.test(u.protocol) || !u.hostname.includes('.')) return { error: 'invalid_url' };
+  const clean = normRepoUrl(url);
+  const sameUrl = (kit.catalog || []).find((c) => normRepoUrl(c.url) === clean);
+  if (sameUrl) return { entry: sameUrl };
+  const name = String((site && site.name) || rawName || id).trim() || prettify(id);
+  const cards = (site && site.cards) || '';
+  const line = [id, name, url, '', cards, 'auto'].join('|');
+  const catalogFile = path.join(kit.path, 'builds', 'catalog.txt');
+  let text = readText(catalogFile);
+  if (text.length && !/\r?\n$/.test(text)) text += '\r\n';
+  fs.writeFileSync(catalogFile, text + line + '\r\n', 'ascii');
+  const added = { id, name, url, version: '', cards, launcher: 'auto' };
+  if (Array.isArray(kit.catalog)) kit.catalog.push(added);
+  return { entry: added };
+}
+
 function startInstall(id, url, name) {
   const kit = inspectKit(config.kitPath);
   if (!kit.valid) return { error: 'kit_invalid' };
   if ((job && job.active) || (installJob && installJob.running)) return { error: 'already_running' };
   if (!id) return { error: 'missing_build_info' };
-  if (!kit.catalog.some((c) => c.id === id)) return { error: 'not_in_catalog' };
+  const resolved = ensureCatalogForBuild(kit, id, url, name);
+  if (resolved.error) return { error: resolved.error };
+  id = resolved.entry.id;
+  if (!String(name || '').trim()) name = resolved.entry.name || id;
   const setupScript = path.join(kit.path, 'scripts', 'setup.ps1');
   if (!fs.existsSync(setupScript)) return { error: 'setup_missing' };
   const j = {
@@ -1501,6 +1771,34 @@ function cmpVersion(a, b) {
   return 0;
 }
 
+function httpGetBuffer(url, opts) {
+  const o = opts || {};
+  const timeoutMs = o.timeoutMs || 15000;
+  const left = o.redirects == null ? 5 : o.redirects;
+  return new Promise((resolve, reject) => {
+    let u;
+    try { u = new URL(url); } catch (e) { reject(new Error('bad_url')); return; }
+    const lib = u.protocol === 'http:' ? http : https;
+    let req;
+    try {
+      req = lib.get(u, { headers: Object.assign({ 'User-Agent': 'sol-benchmark' }, o.headers || {}), timeout: timeoutMs }, (res) => {
+        if (res.statusCode >= 300 && res.statusCode < 400 && res.headers.location && left > 0) {
+          res.resume();
+          resolve(httpGetBuffer(new URL(res.headers.location, u).toString(), Object.assign({}, o, { redirects: left - 1 })));
+          return;
+        }
+        if (res.statusCode !== 200) { res.resume(); reject(new Error('HTTP ' + res.statusCode)); return; }
+        const chunks = [];
+        res.on('data', (d) => chunks.push(d));
+        res.on('end', () => resolve(Buffer.concat(chunks)));
+        res.on('error', reject);
+      });
+      req.on('timeout', () => { req.destroy(new Error('Request timed out')); });
+      req.on('error', reject);
+    } catch (e) { reject(e); }
+  });
+}
+
 function httpsGetBuffer(url, redirects) {
   const left = redirects == null ? 5 : redirects;
   return new Promise((resolve, reject) => {
@@ -1669,6 +1967,7 @@ async function installUpdate() {
 /* ------------------------------------------------------------------ */
 
 function statePayload() {
+  ensureActivityFresh();
   const kit = inspectKit(config.kitPath);
   const realRuns = loadResults(kit);
   const demo = false;
@@ -1712,6 +2011,7 @@ function statePayload() {
       activeKitLabel: kitLabel
     },
     builds,
+    activity: activityMeta(),
     zips: listZips(kit),
     results: {
       source: demo ? 'demo' : 'kit',
@@ -1960,6 +2260,11 @@ function handlePost(p, body, res) {
     const r = importFromGithub(body.url);
     if (r.error) return sendJson(res, 400, r);
     return sendJson(res, 200, { ok: true, build: r.build, state: statePayload() });
+  }
+
+  if (p === '/api/builds/refresh') {
+    ensureActivityFresh(true);
+    return sendJson(res, 200, { ok: true, state: statePayload() });
   }
 
   if (p === '/api/builds/local') {

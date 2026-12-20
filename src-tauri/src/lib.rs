@@ -73,6 +73,17 @@ impl Default for Config {
     }
 }
 
+#[derive(Debug, Clone, Default)]
+struct ActivityState {
+    sites: Vec<Value>,
+    fetched_at: String,
+    fetched_ms: i64,
+    error: String,
+    loaded: bool,
+    loading: bool,
+    last_attempt: i64,
+}
+
 #[derive(Debug, Clone, Default, Serialize)]
 #[serde(rename_all = "camelCase")]
 struct JobState {
@@ -90,6 +101,7 @@ struct AppState {
     job: Arc<Mutex<JobState>>,
     child: Arc<Mutex<Option<Child>>>,
     update: Arc<Mutex<UpdateState>>,
+    activity: Arc<Mutex<ActivityState>>,
 }
 
 const UPDATE_CHECK_PS1: &str = r#"$ErrorActionPreference = 'Stop'
@@ -417,6 +429,589 @@ fn parse_catalog(text: &str) -> Vec<Value> {
     out
 }
 
+/* ------------------------------------------------------------------ */
+/* activity.wtf repos (build library source)                           */
+/* ------------------------------------------------------------------ */
+
+const ACTIVITY_SITE: &str = "https://activity.wtf";
+const ACTIVITY_TTL_MS: i64 = 10 * 60 * 1000;
+const ACTIVITY_RETRY_MS: i64 = 60 * 1000;
+
+const ACTIVITY_FETCH_PS1: &str = r#"param([string]$Out)
+$ErrorActionPreference = 'Stop'
+$ProgressPreference = 'SilentlyContinue'
+try { [Net.ServicePointManager]::SecurityProtocol = [Net.SecurityProtocolType]::Tls12 } catch { }
+$r = Invoke-WebRequest -UseBasicParsing -Uri '__API__' -Headers @{ 'User-Agent' = 'sol-benchmark'; 'Accept' = 'application/json' } -TimeoutSec 8
+$txt = [string]$r.Content
+if ([string]::IsNullOrWhiteSpace($txt)) { throw 'bad_response' }
+[IO.File]::WriteAllText($Out, $txt, (New-Object System.Text.UTF8Encoding($false)))
+"#;
+
+fn activity_api() -> String {
+    match std::env::var("SOL_ACTIVITY_API") {
+        Ok(v) if !v.trim().is_empty() => v.trim().to_string(),
+        _ => format!("{}/api/builds", ACTIVITY_SITE),
+    }
+}
+
+fn json_truthy(v: &Value) -> bool {
+    match v {
+        Value::Null => false,
+        Value::Bool(b) => *b,
+        Value::Number(n) => n.as_f64().map(|x| x != 0.0).unwrap_or(true),
+        Value::String(s) => !s.is_empty(),
+        Value::Array(a) => !a.is_empty(),
+        Value::Object(o) => !o.is_empty(),
+    }
+}
+
+fn slugify_id(s: &str) -> String {
+    let mut out = String::new();
+    let mut dash = false;
+    for c in s.to_lowercase().chars() {
+        if c.is_ascii_alphanumeric() {
+            out.push(c);
+            dash = false;
+        } else if !out.is_empty() && !dash {
+            out.push('-');
+            dash = true;
+        }
+    }
+    let trimmed = out.trim_matches('-').to_string();
+    if trimmed.is_empty() {
+        "build".to_string()
+    } else {
+        trimmed
+    }
+}
+
+fn norm_repo_url(u: &str) -> String {
+    let mut out = u.trim().trim_end_matches('/').to_string();
+    if out.to_lowercase().ends_with(".git") {
+        out.truncate(out.len() - 4);
+    }
+    out.to_lowercase()
+}
+
+fn norm_version(v: &str) -> String {
+    let t = v.trim();
+    if t.len() >= 1 && (t.starts_with('v') || t.starts_with('V')) {
+        t[1..].to_string()
+    } else {
+        t.to_string()
+    }
+}
+
+fn url_host(url: &str) -> String {
+    let rest = url.splitn(2, "://").nth(1).unwrap_or(url);
+    let host = rest.split('/').next().unwrap_or("");
+    let host = host.rsplit('@').next().unwrap_or(host);
+    host.split(':').next().unwrap_or("").to_string()
+}
+
+fn normalize_site_builds(payload: &Value) -> Vec<Value> {
+    let list = payload
+        .get("builds")
+        .and_then(|b| b.as_array())
+        .cloned()
+        .unwrap_or_default();
+    let mut out: Vec<(i64, Value)> = Vec::new();
+    let mut seen: std::collections::HashSet<String> = std::collections::HashSet::new();
+    for b in &list {
+        let raw_id = match b.get("id").and_then(|x| x.as_str()) {
+            Some(s) if !s.is_empty() => s,
+            _ => continue,
+        };
+        if b.get("removedAt").map(json_truthy).unwrap_or(false) {
+            continue;
+        }
+        let repo = b.get("repo").cloned().unwrap_or_else(|| json!({}));
+        if repo.get("kind").and_then(|x| x.as_str()) == Some("untracked") {
+            continue;
+        }
+        let url = b
+            .get("repoUrl")
+            .and_then(|x| x.as_str())
+            .filter(|s| !s.trim().is_empty())
+            .or_else(|| repo.get("webUrl").and_then(|x| x.as_str()))
+            .unwrap_or("")
+            .trim()
+            .to_string();
+        let lower = url.to_lowercase();
+        if !(lower.starts_with("http://") || lower.starts_with("https://")) {
+            continue;
+        }
+        let id = slugify_id(raw_id);
+        if !seen.insert(id.clone()) {
+            continue;
+        }
+        let vendors: Vec<String> = b
+            .get("vendors")
+            .and_then(|x| x.as_array())
+            .map(|arr| {
+                arr.iter()
+                    .filter_map(|v| v.as_str())
+                    .map(|v| match v {
+                        "nvidia" => "NVIDIA".to_string(),
+                        "amd" => "AMD".to_string(),
+                        other => other.to_uppercase(),
+                    })
+                    .collect()
+            })
+            .unwrap_or_default();
+        let cards = vendors.join(", ");
+        let cfs = b
+            .get("consoleFps")
+            .and_then(|x| x.as_array())
+            .cloned()
+            .unwrap_or_default();
+        let pick_console = |key: &str| -> Option<f64> {
+            cfs.iter()
+                .find(|x| {
+                    x.get("console").and_then(|c| c.as_str()) == Some(key)
+                        && x.get("fps").map(|f| f.is_number()).unwrap_or(false)
+                })
+                .and_then(|x| x.get("fps").and_then(|f| f.as_f64()))
+        };
+        let series_s = pick_console("series-s");
+        let series_x = pick_console("series-x");
+        let mut host = b
+            .get("repoHost")
+            .and_then(|x| x.as_str())
+            .filter(|s| !s.is_empty())
+            .map(|s| s.to_string())
+            .unwrap_or_default();
+        if host.is_empty() {
+            host = repo
+                .get("host")
+                .and_then(|x| x.as_str())
+                .filter(|s| !s.is_empty())
+                .map(|s| s.to_string())
+                .unwrap_or_default();
+        }
+        if host.is_empty() {
+            host = url_host(&url);
+        }
+        let rank_opt = b.get("rank").and_then(|x| x.as_f64());
+        let rank_json = match rank_opt {
+            Some(r) => json!(r as i64),
+            None => Value::Null,
+        };
+        let score = b
+            .get("score")
+            .and_then(|s| s.get("value"))
+            .and_then(|v| v.as_f64());
+        let score_delta = b.get("scoreDelta").and_then(|x| x.as_f64()).unwrap_or(0.0);
+        let verified = b.get("verified").and_then(|x| x.as_bool()).unwrap_or(false);
+        let fps = b
+            .get("benchmark")
+            .and_then(|x| x.get("avgFps"))
+            .and_then(|x| x.as_f64());
+        let gpu = b
+            .get("benchmark")
+            .and_then(|x| x.get("gpu"))
+            .and_then(|x| x.as_str())
+            .unwrap_or("")
+            .to_string();
+        let benched_version = b
+            .get("fair")
+            .and_then(|x| x.get("integrity"))
+            .and_then(|x| x.get("version"))
+            .and_then(|x| x.as_str())
+            .unwrap_or("")
+            .to_string();
+        let stars = repo.get("stars").and_then(|x| x.as_f64());
+        let item = json!({
+            "id": id,
+            "name": b.get("name").and_then(|x| x.as_str()).filter(|s| !s.is_empty()).unwrap_or(raw_id),
+            "author": b.get("author").and_then(|x| x.as_str()).unwrap_or(""),
+            "url": url,
+            "host": host,
+            "repoKind": repo.get("kind").and_then(|x| x.as_str()).unwrap_or(""),
+            "cards": cards,
+            "vendors": vendors,
+            "rank": rank_json,
+            "score": score,
+            "scoreDelta": score_delta,
+            "verified": verified,
+            "status": b.get("status").and_then(|x| x.as_str()).unwrap_or(""),
+            "fps": fps,
+            "gpu": gpu,
+            "seriesS": series_s,
+            "seriesX": series_x,
+            "benchedVersion": benched_version,
+            "stars": stars,
+            "summary": b.get("summary").and_then(|x| x.as_str()).unwrap_or(""),
+            "updatedAt": b.get("updatedAt").and_then(|x| x.as_str()).unwrap_or("")
+        });
+        out.push((rank_opt.map(|r| r as i64).unwrap_or(9999), item));
+    }
+    out.sort_by_key(|(r, _)| *r);
+    out.into_iter().map(|(_, v)| v).collect()
+}
+
+fn site_meta(s: &Value) -> Value {
+    let id = s["id"].as_str().unwrap_or("");
+    json!({
+        "id": id,
+        "rank": s["rank"],
+        "score": s["score"],
+        "scoreDelta": s["scoreDelta"],
+        "verified": s["verified"],
+        "status": s["status"],
+        "author": s["author"],
+        "fps": s["fps"],
+        "gpu": s["gpu"],
+        "seriesS": s["seriesS"],
+        "seriesX": s["seriesX"],
+        "benchedVersion": s["benchedVersion"],
+        "host": s["host"],
+        "repoKind": s["repoKind"],
+        "stars": s["stars"],
+        "page": format!("{}/builds/{}", ACTIVITY_SITE, id)
+    })
+}
+
+fn activity_meta(a: &ActivityState) -> Value {
+    let has = a.loaded;
+    let loading = a.loading;
+    let status = if has {
+        if a.error.is_empty() { "ok" } else { "stale" }
+    } else if !a.error.is_empty() && !loading {
+        "offline"
+    } else {
+        "loading"
+    };
+    json!({
+        "source": "activity.wtf",
+        "url": ACTIVITY_SITE,
+        "status": status,
+        "loading": loading,
+        "fetchedAt": if a.fetched_at.is_empty() { Value::Null } else { Value::String(a.fetched_at.clone()) },
+        "count": a.sites.len(),
+        "error": a.error
+    })
+}
+
+fn load_activity_cache(root: &Path) -> ActivityState {
+    let mut st = ActivityState::default();
+    let txt = read_text(&root.join("data").join("activity-builds.json"));
+    if txt.trim().is_empty() {
+        return st;
+    }
+    let v: Value = match serde_json::from_str(txt.trim_start_matches('\u{feff}')) {
+        Ok(v) => v,
+        Err(_) => return st,
+    };
+    let payload = if v
+        .get("payload")
+        .and_then(|p| p.get("builds"))
+        .map(|b| b.is_array())
+        .unwrap_or(false)
+    {
+        v["payload"].clone()
+    } else if v.get("builds").map(|b| b.is_array()).unwrap_or(false) {
+        json!({ "builds": v["builds"].clone() })
+    } else {
+        return st;
+    };
+    st.fetched_at = v
+        .get("fetchedAt")
+        .and_then(|x| x.as_str())
+        .unwrap_or("")
+        .to_string();
+    st.fetched_ms = chrono::DateTime::parse_from_rfc3339(&st.fetched_at)
+        .map(|d| d.timestamp_millis())
+        .unwrap_or(0);
+    st.sites = normalize_site_builds(&payload);
+    st.loaded = true;
+    st
+}
+
+fn fetch_activity_payload(root: &Path) -> Result<Value, String> {
+    let api = activity_api();
+    let script = ACTIVITY_FETCH_PS1.replace("__API__", &api.replace('\'', "''"));
+    let dir = root.join("updates");
+    let _ = fs::create_dir_all(&dir);
+    let out_file = dir.join("activity-builds.raw.json");
+    let _ = fs::remove_file(&out_file);
+    let out_s = out_file.to_string_lossy().to_string();
+    run_ps_script(root, "fetch-activity.ps1", &script, &["-Out".into(), out_s])?;
+    let txt = fs::read_to_string(&out_file).map_err(|_| "bad_response".to_string())?;
+    let _ = fs::remove_file(&out_file);
+    let data: Value = serde_json::from_str(txt.trim_start_matches('\u{feff}'))
+        .map_err(|_| "bad_response".to_string())?;
+    if !data.get("builds").map(|b| b.is_array()).unwrap_or(false) {
+        return Err("bad_response".to_string());
+    }
+    Ok(data)
+}
+
+fn ensure_activity_fresh(root: &Path, act: &Arc<Mutex<ActivityState>>, force: bool) {
+    {
+        let mut a = act.lock().unwrap();
+        let now = Utc::now().timestamp_millis();
+        let stale = a.fetched_ms == 0 || (now - a.fetched_ms) > ACTIVITY_TTL_MS;
+        if !stale && !force {
+            return;
+        }
+        if a.loading {
+            return;
+        }
+        if !force && a.last_attempt > 0 && (now - a.last_attempt) < ACTIVITY_RETRY_MS {
+            return;
+        }
+        a.loading = true;
+        a.last_attempt = now;
+    }
+    let root = root.to_path_buf();
+    let act2 = Arc::clone(act);
+    thread::spawn(move || {
+        let result = fetch_activity_payload(&root);
+        let mut a = act2.lock().unwrap();
+        match result {
+            Ok(payload) => {
+                let fetched_at = Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Millis, true);
+                a.sites = normalize_site_builds(&payload);
+                a.fetched_at = fetched_at.clone();
+                a.fetched_ms = Utc::now().timestamp_millis();
+                a.loaded = true;
+                a.error.clear();
+                let cache = json!({ "fetchedAt": fetched_at, "payload": payload });
+                if let Ok(s) = serde_json::to_string(&cache) {
+                    let dir = root.join("data");
+                    let _ = fs::create_dir_all(&dir);
+                    let _ = fs::write(dir.join("activity-builds.json"), s);
+                }
+            }
+            Err(e) => {
+                let mut msg: String = e.lines().last().unwrap_or("").trim().to_string();
+                if msg.is_empty() {
+                    msg = "fetch_failed".to_string();
+                }
+                if msg.chars().count() > 200 {
+                    msg = msg.chars().take(200).collect();
+                }
+                a.error = msg;
+            }
+        }
+        a.loading = false;
+    });
+}
+
+fn build_info(builds_dir: &str, id: &str) -> Option<Value> {
+    if builds_dir.is_empty() || id.is_empty() {
+        return None;
+    }
+    let p = Path::new(builds_dir)
+        .join("build-info")
+        .join(format!("{}.json", id));
+    let txt = read_text(&p);
+    if txt.trim().is_empty() {
+        return None;
+    }
+    serde_json::from_str::<Value>(txt.trim_start_matches('\u{feff}')).ok()
+}
+
+fn build_is_installed(builds_dir: &str, id: &str) -> bool {
+    if builds_dir.is_empty() || id.is_empty() {
+        return false;
+    }
+    let base = Path::new(builds_dir);
+    base.join("build-info").join(format!("{}.json", id)).is_file() || base.join(id).exists()
+}
+
+fn catalog_build_item(
+    c: &Value,
+    site: Option<&Value>,
+    builds_dir: &str,
+    queue_ids: &std::collections::HashSet<String>,
+) -> Value {
+    let id = c["id"].as_str().unwrap_or("");
+    let info = build_info(builds_dir, id);
+    let installed = build_is_installed(builds_dir, id) || info.is_some();
+    let cat_version = c["version"].as_str().unwrap_or("");
+    let inst_version = info
+        .as_ref()
+        .and_then(|i| i.get("version"))
+        .and_then(|x| x.as_str())
+        .unwrap_or("");
+    let version = if !inst_version.is_empty() {
+        inst_version
+    } else {
+        cat_version
+    };
+    let name = info
+        .as_ref()
+        .and_then(|i| i.get("display"))
+        .and_then(|x| x.as_str())
+        .filter(|s| !s.is_empty())
+        .or_else(|| {
+            site.and_then(|s| s.get("name"))
+                .and_then(|x| x.as_str())
+                .filter(|s| !s.is_empty())
+        })
+        .or_else(|| c["name"].as_str().filter(|s| !s.is_empty()))
+        .unwrap_or(id);
+    let url = site
+        .and_then(|s| s.get("url"))
+        .and_then(|x| x.as_str())
+        .filter(|s| !s.is_empty())
+        .unwrap_or_else(|| c["url"].as_str().unwrap_or(""));
+    let cards = site
+        .and_then(|s| s.get("cards"))
+        .and_then(|x| x.as_str())
+        .filter(|s| !s.is_empty())
+        .or_else(|| c["cards"].as_str())
+        .unwrap_or("");
+    let launcher = info
+        .as_ref()
+        .and_then(|i| i.get("launcher"))
+        .and_then(|x| x.as_str())
+        .filter(|s| !s.is_empty())
+        .or_else(|| c["launcher"].as_str())
+        .unwrap_or("auto");
+    let update_available = installed
+        && !cat_version.is_empty()
+        && norm_version(inst_version) != norm_version(cat_version);
+    json!({
+        "id": id,
+        "name": name,
+        "version": version,
+        "catalogVersion": cat_version,
+        "url": url,
+        "cards": cards,
+        "launcher": launcher,
+        "installed": installed,
+        "inQueue": queue_ids.contains(id),
+        "local": false,
+        "localPath": "",
+        "source": if site.is_some() { "activity" } else { "kit" },
+        "family": info.as_ref().and_then(|i| i.get("family")).and_then(|x| x.as_str()).unwrap_or(""),
+        "rayTracing": info.as_ref().and_then(|i| i.get("rayTracing")).and_then(|x| x.as_str()).unwrap_or(""),
+        "fairReadback": info.as_ref().and_then(|i| i.get("fairReadback")).and_then(|x| x.as_bool()).unwrap_or(false),
+        "updateAvailable": update_available,
+        "site": site.map(site_meta).unwrap_or(Value::Null)
+    })
+}
+
+fn activity_build_item(
+    s: &Value,
+    builds_dir: &str,
+    queue_ids: &std::collections::HashSet<String>,
+) -> Value {
+    let id = s["id"].as_str().unwrap_or("");
+    let info = build_info(builds_dir, id);
+    let installed = build_is_installed(builds_dir, id) || info.is_some();
+    let name = info
+        .as_ref()
+        .and_then(|i| i.get("display"))
+        .and_then(|x| x.as_str())
+        .filter(|s| !s.is_empty())
+        .or_else(|| s["name"].as_str().filter(|x| !x.is_empty()))
+        .unwrap_or(id);
+    let version = info
+        .as_ref()
+        .and_then(|i| i.get("version"))
+        .and_then(|x| x.as_str())
+        .unwrap_or("");
+    let launcher = info
+        .as_ref()
+        .and_then(|i| i.get("launcher"))
+        .and_then(|x| x.as_str())
+        .filter(|s| !s.is_empty())
+        .unwrap_or("auto");
+    json!({
+        "id": id,
+        "name": name,
+        "version": version,
+        "catalogVersion": "",
+        "url": s["url"],
+        "cards": s["cards"],
+        "launcher": launcher,
+        "installed": installed,
+        "inQueue": queue_ids.contains(id),
+        "local": false,
+        "localPath": "",
+        "source": "activity",
+        "family": info.as_ref().and_then(|i| i.get("family")).and_then(|x| x.as_str()).unwrap_or(""),
+        "rayTracing": info.as_ref().and_then(|i| i.get("rayTracing")).and_then(|x| x.as_str()).unwrap_or(""),
+        "fairReadback": info.as_ref().and_then(|i| i.get("fairReadback")).and_then(|x| x.as_bool()).unwrap_or(false),
+        "updateAvailable": false,
+        "site": site_meta(s)
+    })
+}
+
+// Appends a site-only build to the kit catalog (the same format Setup expects)
+// before Setup -Builds runs for it. Returns the resolved id and display name.
+fn ensure_catalog_entry(
+    kit_dir: &Path,
+    id: &str,
+    url: &str,
+    name: &str,
+    sites: &[Value],
+) -> Result<(String, String), String> {
+    let site = sites
+        .iter()
+        .find(|s| s.get("id").and_then(|x| x.as_str()) == Some(id));
+    let eff_url = site
+        .and_then(|s| s.get("url").and_then(|x| x.as_str()))
+        .filter(|s| !s.is_empty())
+        .unwrap_or(url)
+        .trim()
+        .to_string();
+    let cat_path = kit_dir.join("builds").join("catalog.txt");
+    let text = read_text(&cat_path);
+    let catalog = parse_catalog(&text);
+    if let Some(e) = catalog.iter().find(|c| c["id"].as_str() == Some(id)) {
+        return Ok((
+            e["id"].as_str().unwrap_or(id).to_string(),
+            e["name"].as_str().unwrap_or(name).to_string(),
+        ));
+    }
+    if !eff_url.is_empty() {
+        let clean = norm_repo_url(&eff_url);
+        if let Some(e) = catalog
+            .iter()
+            .find(|c| norm_repo_url(c["url"].as_str().unwrap_or("")) == clean)
+        {
+            return Ok((
+                e["id"].as_str().unwrap_or(id).to_string(),
+                e["name"].as_str().unwrap_or(name).to_string(),
+            ));
+        }
+    }
+    if eff_url.is_empty() {
+        return Err("not_in_catalog".into());
+    }
+    let lower = eff_url.to_lowercase();
+    if !(lower.starts_with("http://") || lower.starts_with("https://")) || !url_host(&eff_url).contains('.') {
+        return Err("invalid_url".into());
+    }
+    let disp = if !name.trim().is_empty() {
+        name.trim().to_string()
+    } else {
+        site.and_then(|s| s.get("name"))
+            .and_then(|x| x.as_str())
+            .filter(|s| !s.is_empty())
+            .map(|s| s.to_string())
+            .unwrap_or_else(|| id.to_string())
+    };
+    let cards = site
+        .and_then(|s| s.get("cards"))
+        .and_then(|x| x.as_str())
+        .unwrap_or("");
+    let line = format!("{}|{}|{}||{}|auto", id, disp, eff_url, cards);
+    let mut new_text = text.clone();
+    if !new_text.is_empty() && !new_text.ends_with('\n') {
+        new_text.push_str("\r\n");
+    }
+    new_text.push_str(&line);
+    new_text.push_str("\r\n");
+    write_text(&cat_path, &new_text);
+    Ok((id.to_string(), disp))
+}
+
 fn inspect_kit(kit_path: &str) -> Value {
     if kit_path.trim().is_empty() {
         return json!({
@@ -560,6 +1155,7 @@ fn kit_display_name(kit_path: &Path) -> String {
 }
 
 fn state_payload(st: &AppState) -> Value {
+    ensure_activity_fresh(&st.root, &st.activity, false);
     let cfg = st.config.lock().unwrap().clone();
     let mut kit = inspect_kit(&cfg.kit_path);
     let valid = kit["valid"].as_bool().unwrap_or(false);
@@ -577,32 +1173,139 @@ fn state_payload(st: &AppState) -> Value {
     } else {
         json!({ "dir": "", "exists": false, "items": [] })
     };
+    let builds_dir = kit["buildsDir"].as_str().unwrap_or("").to_string();
+    let queue_ids: std::collections::HashSet<String> = kit["queueEntries"]
+        .as_array()
+        .map(|arr| {
+            arr.iter()
+                .filter_map(|e| e["id"].as_str().map(|s| s.to_string()))
+                .collect()
+        })
+        .unwrap_or_default();
+    let catalog: Vec<Value> = kit["catalog"].as_array().cloned().unwrap_or_default();
+    let (sites, activity_info) = {
+        let a = st.activity.lock().unwrap();
+        (a.sites.clone(), activity_meta(&a))
+    };
     let mut builds: Vec<Value> = Vec::new();
-    if let Some(cat) = kit["catalog"].as_array() {
-        for c in cat {
-            let id = c["id"].as_str().unwrap_or("");
-            let builds_dir = kit["buildsDir"].as_str().unwrap_or("");
-            let installed = !builds_dir.is_empty() && !id.is_empty() && (Path::new(builds_dir).join("build-info").join(format!("{}.json", id)).is_file() || Path::new(builds_dir).join(id).exists());
-            builds.push(json!({
-                "id": id,
-                "name": c["name"].as_str().unwrap_or(id),
-                "url": c["url"].as_str().unwrap_or(""),
-                "version": c["version"].as_str().unwrap_or(""),
-                "cards": c["cards"].as_str().unwrap_or(""),
-                "launcher": c["launcher"].as_str().unwrap_or("auto"),
-                "source": "catalog",
-                "installed": installed
-            }));
+    let mut seen: std::collections::HashSet<String> = std::collections::HashSet::new();
+    if !sites.is_empty() {
+        let mut by_url: HashMap<String, usize> = HashMap::new();
+        let mut by_id: HashMap<String, usize> = HashMap::new();
+        for (i, c) in catalog.iter().enumerate() {
+            let cid = c["id"].as_str().unwrap_or("");
+            by_id.insert(cid.to_string(), i);
+            let cu = c["url"].as_str().unwrap_or("");
+            if !cu.trim().is_empty() {
+                by_url.insert(norm_repo_url(cu), i);
+            }
+        }
+        let mut catalog_seen: std::collections::HashSet<usize> = std::collections::HashSet::new();
+        for s in &sites {
+            let sid = s["id"].as_str().unwrap_or("");
+            let surl = norm_repo_url(s["url"].as_str().unwrap_or(""));
+            let hit = by_url.get(&surl).copied().or_else(|| by_id.get(sid).copied());
+            if let Some(ci) = hit {
+                catalog_seen.insert(ci);
+                let c = &catalog[ci];
+                let cid = c["id"].as_str().unwrap_or("").to_string();
+                if seen.insert(cid) {
+                    builds.push(catalog_build_item(c, Some(s), &builds_dir, &queue_ids));
+                }
+            } else if seen.insert(sid.to_string()) {
+                builds.push(activity_build_item(s, &builds_dir, &queue_ids));
+            }
+        }
+        for (ci, c) in catalog.iter().enumerate() {
+            if catalog_seen.contains(&ci) {
+                continue;
+            }
+            let cid = c["id"].as_str().unwrap_or("").to_string();
+            if seen.contains(&cid) {
+                continue;
+            }
+            let cu = norm_repo_url(c["url"].as_str().unwrap_or(""));
+            if !cu.is_empty()
+                && sites
+                    .iter()
+                    .any(|s| norm_repo_url(s["url"].as_str().unwrap_or("")) == cu)
+            {
+                continue;
+            }
+            seen.insert(cid);
+            builds.push(catalog_build_item(c, None, &builds_dir, &queue_ids));
+        }
+    } else {
+        for c in &catalog {
+            let cid = c["id"].as_str().unwrap_or("").to_string();
+            if seen.insert(cid) {
+                builds.push(catalog_build_item(c, None, &builds_dir, &queue_ids));
+            }
+        }
+    }
+    // Installed builds that are not in the catalog or the activity list.
+    if !builds_dir.is_empty() {
+        if let Ok(rd) = fs::read_dir(Path::new(&builds_dir).join("build-info")) {
+            let mut files: Vec<String> = rd
+                .flatten()
+                .map(|e| e.file_name().to_string_lossy().to_string())
+                .filter(|n| n.to_lowercase().ends_with(".json"))
+                .collect();
+            files.sort();
+            for fname in files {
+                let txt = read_text(&Path::new(&builds_dir).join("build-info").join(&fname));
+                let info: Value =
+                    serde_json::from_str(txt.trim_start_matches('\u{feff}')).unwrap_or(Value::Null);
+                let id = info["name"].as_str().unwrap_or("").to_string();
+                if id.is_empty() || !seen.insert(id.clone()) {
+                    continue;
+                }
+                builds.push(json!({
+                    "id": id,
+                    "name": info["display"].as_str().filter(|s| !s.is_empty()).unwrap_or(id.as_str()),
+                    "version": info["version"].as_str().unwrap_or(""),
+                    "catalogVersion": "",
+                    "url": info["source"].as_str().unwrap_or(""),
+                    "cards": "",
+                    "launcher": info["launcher"].as_str().filter(|s| !s.is_empty()).unwrap_or("auto"),
+                    "installed": true,
+                    "inQueue": queue_ids.contains(&id),
+                    "local": false,
+                    "localPath": "",
+                    "source": "kit",
+                    "family": info["family"].as_str().unwrap_or(""),
+                    "rayTracing": info["rayTracing"].as_str().unwrap_or(""),
+                    "fairReadback": info["fairReadback"].as_bool().unwrap_or(false),
+                    "updateAvailable": false,
+                    "site": Value::Null
+                }));
+            }
         }
     }
     for b in &cfg.local_builds {
+        if seen.contains(&b.id) {
+            continue;
+        }
         builds.push(json!({
             "id": b.id,
             "name": b.name,
             "path": b.path,
             "added": b.added,
+            "version": "",
+            "catalogVersion": "",
+            "url": "",
+            "cards": "",
+            "launcher": "",
+            "installed": false,
+            "inQueue": false,
+            "local": true,
+            "localPath": b.path,
             "source": "local",
-            "installed": Path::new(&b.path).exists()
+            "family": "",
+            "rayTracing": "",
+            "fairReadback": false,
+            "updateAvailable": false,
+            "site": null
         }));
     }
 
@@ -627,6 +1330,7 @@ fn state_payload(st: &AppState) -> Value {
             "runs": []
         },
         "builds": builds,
+        "activity": activity_info,
         "allQueuedDone": false,
         "job": job,
         "update": {
@@ -900,6 +1604,10 @@ fn api_call(
     if m == "GET" && route == "/api/state" {
         return json!({ "status": 200, "body": state_payload(&state) });
     }
+    if m == "POST" && route == "/api/builds/refresh" {
+        ensure_activity_fresh(&state.root, &state.activity, true);
+        return json!({ "status": 200, "body": { "ok": true, "state": state_payload(&state) } });
+    }
     if m == "GET" && route == "/api/job" {
         let job = state.job.lock().unwrap().clone();
         return json!({ "status": 200, "body": job });
@@ -999,8 +1707,8 @@ fn api_call(
         let kit = inspect_kit(&cfg.kit_path);
         let id = b.get("id").and_then(|x| x.as_str()).unwrap_or("").trim().to_string();
         let url = b.get("url").and_then(|x| x.as_str()).unwrap_or("").trim().to_string();
-        let name = b.get("name").and_then(|x| x.as_str()).unwrap_or(&id).to_string();
-        if id.is_empty() || url.is_empty() {
+        let raw_name = b.get("name").and_then(|x| x.as_str()).unwrap_or("").trim().to_string();
+        if id.is_empty() {
             return json!({ "status": 400, "body": { "error": "missing_build_info" } });
         }
         let kit_dir = PathBuf::from(&cfg.kit_path);
@@ -1009,6 +1717,19 @@ fn api_call(
         if !setup_script.is_file() {
             return json!({ "status": 400, "body": { "error": "setup_missing" } });
         }
+        // Site-only builds are appended to the kit catalog first; Setup -Builds only accepts catalog ids.
+        let sites: Vec<Value> = state.activity.lock().unwrap().sites.clone();
+        let (id, resolved_name) = match ensure_catalog_entry(&kit_dir, &id, &url, &raw_name, &sites) {
+            Ok(v) => v,
+            Err(e) => return json!({ "status": 400, "body": { "error": e } }),
+        };
+        let name = if !raw_name.is_empty() {
+            raw_name
+        } else if !resolved_name.trim().is_empty() {
+            resolved_name
+        } else {
+            id.clone()
+        };
         let builds_dir = kit["buildsDir"]
             .as_str()
             .filter(|s| !s.is_empty())
@@ -1438,6 +2159,8 @@ fn api_call(
 pub fn run() {
     let root = app_root();
     let cfg = load_config(&root);
+    let activity = Arc::new(Mutex::new(load_activity_cache(&root)));
+    ensure_activity_fresh(&root, &activity, false);
     tauri::Builder::default()
         .manage(AppState {
             root,
@@ -1445,6 +2168,7 @@ pub fn run() {
             job: Arc::new(Mutex::new(JobState::default())),
             child: Arc::new(Mutex::new(None)),
             update: Arc::new(Mutex::new(UpdateState::default())),
+            activity,
         })
         .invoke_handler(tauri::generate_handler![api_call])
         .run(tauri::generate_context!())
